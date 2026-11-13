@@ -15,21 +15,19 @@ const TARGET_BLOCK_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Mode {
-    V1Fixed,
-    V2Fixed,
-    V2Compact,
-    V2Auto,
+    Fixed,
+    Compact,
+    Auto,
 }
 
 impl Mode {
-    const ALL: [Self; 4] = [Self::V1Fixed, Self::V2Fixed, Self::V2Compact, Self::V2Auto];
+    const ALL: [Self; 3] = [Self::Fixed, Self::Compact, Self::Auto];
 
     fn name(self) -> &'static str {
         match self {
-            Self::V1Fixed => "v1-fixed",
-            Self::V2Fixed => "v2-fixed",
-            Self::V2Compact => "v2-compact",
-            Self::V2Auto => "v2-auto",
+            Self::Fixed => "v2-fixed",
+            Self::Compact => "v2-compact",
+            Self::Auto => "v2-auto",
         }
     }
 
@@ -40,10 +38,13 @@ impl Mode {
             zstd_level: 1,
         };
         match self {
-            Self::V1Fixed => ShardWriter::new(output, options),
-            Self::V2Fixed => ShardWriter::new_v2(output, options, DirectoryEncoding::Fixed),
-            Self::V2Compact => ShardWriter::new_v2(output, options, DirectoryEncoding::Compact),
-            Self::V2Auto => ShardWriter::new_v2(output, options, DirectoryEncoding::Auto),
+            Self::Fixed => {
+                ShardWriter::new_with_directory(output, options, DirectoryEncoding::Fixed)
+            }
+            Self::Compact => {
+                ShardWriter::new_with_directory(output, options, DirectoryEncoding::Compact)
+            }
+            Self::Auto => ShardWriter::new_with_directory(output, options, DirectoryEncoding::Auto),
         }
         .unwrap()
     }
@@ -108,7 +109,7 @@ fn main() {
         );
     }
     let baseline = rows[0].stored_bytes as f64;
-    println!("\nrelative to v1 fixed:");
+    println!("\nrelative to v2 fixed:");
     for row in &rows[1..] {
         println!(
             "  {:<10} {:+.2}% ({:+.2} MiB), {} blocks, {:.2} MiB raw payload",

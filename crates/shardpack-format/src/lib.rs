@@ -27,11 +27,10 @@ pub use shard_header::{SHARD_HEADER_SIZE, ShardHeader};
 pub use transcode::{plaintext_block, plaintext_shard_header};
 pub use writer::{ShardSummary, ShardWriter, WriterOptions};
 
-pub const FORMAT_VERSION: u16 = 1;
-pub const FORMAT_VERSION_V2: u16 = 2;
+pub const FORMAT_VERSION: u16 = 2;
 
 pub(crate) fn supported_format_version(version: u16) -> bool {
-    matches!(version, FORMAT_VERSION | FORMAT_VERSION_V2)
+    version == FORMAT_VERSION
 }
 
 mod error {

@@ -5,15 +5,13 @@ using SunDoge.ShardPack.Interop;
 namespace SunDoge.ShardPack;
 
 public enum BlockCodec : byte { None = 0, Zstd = 1 }
-public enum ShardFormatVersion : ushort { V1 = 1, V2 = 2 }
 public enum DirectoryEncoding : byte { Fixed = 0, Compact = 1, Auto = 2 }
 public sealed record WriterOptions
 {
     public int TargetBlockBytes { get; init; } = 16 * 1024 * 1024;
     public BlockCodec Codec { get; init; } = BlockCodec.None;
     public int ZstdLevel { get; init; } = 1;
-    public ShardFormatVersion FormatVersion { get; init; } = ShardFormatVersion.V1;
-    public DirectoryEncoding DirectoryEncoding { get; init; } = DirectoryEncoding.Fixed;
+    public DirectoryEncoding DirectoryEncoding { get; init; } = DirectoryEncoding.Auto;
 }
 public sealed record ShardSummary(byte[] ShardId, ulong ByteSize, ulong RecordCount,
     uint BlockCount, byte[] AccumulatorA, byte[] AccumulatorB);
@@ -35,10 +33,8 @@ public sealed unsafe class ShardWriter : IDisposable
         options ??= new();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.TargetBlockBytes);
         if (!Enum.IsDefined(options.Codec)) throw new ArgumentOutOfRangeException(nameof(options));
-        if (!Enum.IsDefined(options.FormatVersion) || !Enum.IsDefined(options.DirectoryEncoding))
+        if (!Enum.IsDefined(options.DirectoryEncoding))
             throw new ArgumentOutOfRangeException(nameof(options));
-        if (options.FormatVersion == ShardFormatVersion.V1 && options.DirectoryEncoding != DirectoryEncoding.Fixed)
-            throw new ArgumentException("Compact and auto directories require format version 2.", nameof(options));
         StreamBridge.ValidateKey(key);
         bridge = new(stream, leaveOpen);
         var context = GCHandle.Alloc(bridge);
@@ -47,12 +43,9 @@ public sealed unsafe class ShardWriter : IDisposable
         {
             fixed (byte* keyBytes = key)
             {
-                int status = options.FormatVersion == ShardFormatVersion.V1
-                    ? NativeMethods.spk_writer_open(bridge.Callbacks(context), keyBytes,
-                        (nuint)options.TargetBlockBytes, (byte)options.Codec, options.ZstdLevel, &pointer)
-                    : NativeMethods.spk_writer_open_v2(bridge.Callbacks(context), keyBytes,
-                        (nuint)options.TargetBlockBytes, (byte)options.Codec, options.ZstdLevel,
-                        (byte)options.DirectoryEncoding, &pointer);
+                int status = NativeMethods.spk_writer_open_v2(bridge.Callbacks(context), keyBytes,
+                    (nuint)options.TargetBlockBytes, (byte)options.Codec, options.ZstdLevel,
+                    (byte)options.DirectoryEncoding, &pointer);
                 StreamBridge.Check(status, bridge);
             }
             handle = new((nint)pointer, context, true);

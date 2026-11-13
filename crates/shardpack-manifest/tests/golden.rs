@@ -15,12 +15,12 @@ fn reads_and_reproduces_v1_snapshot_without_new_optional_fields() {
 }
 
 #[test]
-fn reads_and_reproduces_v1_layout_without_materialization_stats() {
+fn decodes_but_rejects_legacy_layout_without_v2_recipe() {
     let expected = layout_fixture();
     assert_eq!(hex::encode(expected.encode_to_vec()), LAYOUT_HEX.trim());
     let bytes = hex::decode(LAYOUT_HEX.trim()).unwrap();
     let decoded = proto::LayoutManifest::decode(bytes.as_slice()).unwrap();
-    validate_layout(&decoded).unwrap();
+    assert!(validate_layout(&decoded).is_err());
     assert_eq!(decoded, expected);
 }
 

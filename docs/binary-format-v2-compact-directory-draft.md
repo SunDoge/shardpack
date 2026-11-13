@@ -2,10 +2,10 @@
 
 ## Status
 
-V2 reader and writer support is implemented on the
-`design/binary-format-v2-compact-directory` branch. The v1 wire format and the
-default writer behavior remain unchanged. Rust, Python, C ABI, and .NET writer
-entry points can opt into v2 with fixed, compact, or auto directory encoding.
+Binary format v2 is the only supported shard container. ShardPack materializations
+are rebuildable from the external Lance source of truth, so readers reject v1
+rather than carrying a permanent legacy parser. All writers default to v2 with
+`Auto`; fixed and compact remain explicit benchmarking and policy choices.
 
 The format implementation, manifest compatibility, plain/encrypted golden
 vectors, and cross-layer round trips are covered by tests. `Auto` remains
@@ -49,8 +49,9 @@ content fingerprint.
 
 ## Compatibility model
 
-V2 uses shard format version `2`. V1 readers must reject it as unsupported. A v2
-reader should read both v1 and v2; no reader guesses a version from block contents.
+The shard format version is `2`. Readers accept exactly version 2 and never guess
+a version from block contents. Existing v1 materializations must be discarded and
+rebuilt from their Lance source.
 
 V2 retains the 64-byte shard and block header sizes. Except where specified here,
 header fields, CRC32C coverage, block indexing, jumbo semantics, encryption, exact
@@ -194,8 +195,8 @@ and payload bytes therefore preserves the aggregate content fingerprint. Changin
 the container version does not create a new logical snapshot.
 
 `LayoutRecipe` must record the container format version and requested directory
-encoding. The protobuf fields are optional, so existing golden manifests remain
-byte-stable; absent fields mean container v1 with fixed directories.
+encoding. Validation requires container version 2 and one of `fixed`, `compact`,
+or `auto`; manifests with absent legacy fields are rejected.
 
 ## S3, caching, and encryption
 
@@ -263,7 +264,8 @@ retaining per-sequence shuffle, filtering, checkpoint, and identity semantics.
 Completed:
 
 1. Compact directory encoder/decoder with canonical-varint and malformed-input tests.
-2. V1/v2 sync and async readers, including block-boundary recovery.
+2. V2-only sync and async readers, including block-boundary recovery and explicit
+   v1 rejection.
 3. V2 writers with `Fixed`, `Compact`, and deterministic `Auto` policies.
 4. Plain and independently constructed encrypted golden vectors.
 5. Optional manifest recipe fields with legacy golden-manifest compatibility.

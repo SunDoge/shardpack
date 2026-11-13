@@ -1,4 +1,9 @@
-# ShardPack binary format v1
+# ShardPack binary format v1 (obsolete)
+
+Binary format v1 is no longer supported. ShardPack layouts are rebuildable
+materializations whose source of truth is Lance; discard v1 shards and rebuild
+them as v2. See `binary-format-v2-compact-directory-draft.md` for the active
+format.
 
 For an implementation-oriented diagram, see
 [How to parse a `.spk` shard](spk-parsing.md).

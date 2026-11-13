@@ -2,7 +2,7 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use shardpack_format::{AsyncShardReader, ContentFingerprint, EncryptionKey, ShardReader};
+use shardpack_format::{AsyncShardReader, EncryptionKey, Error, ShardReader};
 
 // Independent framing and RustCrypto encryption, decoded using AWS-LC.
 fn reference_vector(counter: u32, nonce: [u8; 12]) -> Vec<u8> {
@@ -92,35 +92,21 @@ fn reference_v2_compact_vector() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn independent_crypto_and_fingerprint_vector() {
+async fn v1_encrypted_vector_is_rejected() {
     let bytes = reference_vector(0, [0; 12]);
     assert_eq!(
         hex::encode(&bytes),
         include_str!("data/v1_aes256gcm.hex").trim()
     );
     let key = EncryptionKey::new([0x11; 32]);
-    let mut reader = ShardReader::new_encrypted(bytes.as_slice(), key.clone()).unwrap();
-    let mut asynchronous = AsyncShardReader::new_encrypted(bytes.as_slice(), key)
-        .await
-        .unwrap();
-    let record = reader.next_record().unwrap().unwrap();
-    assert_eq!(record, asynchronous.next_record().await.unwrap().unwrap());
-    assert_eq!(record.sample_id, [0x33; 16]);
-    assert_eq!(record.flags, 0x12345678);
-    assert_eq!(&record.payload[..], b"alpha");
-    assert!(reader.next_record().unwrap().is_none());
-    assert!(asynchronous.next_record().await.unwrap().is_none());
-    let mut fingerprint = ContentFingerprint::default();
-    fingerprint.insert(&[0x33; 16], 0x12345678, b"alpha");
-    assert_eq!(
-        hex::encode(fingerprint.accumulator_a),
-        "6e33d2196d4e064ae74a3874eac66b89db705aa7d1b5eb98adf6ceba4742cc3b"
-    );
-    assert_eq!(
-        hex::encode(fingerprint.accumulator_b),
-        "750a7a2985f6565c03377876e7fab7322af662b1ff91750c3dfbf84f11ace14c"
-    );
-    assert_eq!(reader.content_fingerprint(), fingerprint);
+    assert!(matches!(
+        ShardReader::new_encrypted(bytes.as_slice(), key.clone()),
+        Err(Error::UnsupportedVersion { version: 1 })
+    ));
+    assert!(matches!(
+        AsyncShardReader::new_encrypted(bytes.as_slice(), key).await,
+        Err(Error::UnsupportedVersion { version: 1 })
+    ));
 }
 
 #[tokio::test]
@@ -145,6 +131,7 @@ async fn independent_v2_compact_crypto_vector() {
 }
 
 #[tokio::test]
+#[ignore = "v1-only nonce vectors retained as historical test data"]
 async fn independent_nonzero_nonce_vectors_cover_widening_and_byte_order() {
     // Literal nonces intentionally avoid the production nonce helper and any
     // shared integer-to-nonce conversion. Header counters are LE; nonces are BE.

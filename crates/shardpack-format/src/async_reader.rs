@@ -483,7 +483,6 @@ mod tests {
         let raw_header: [u8; BLOCK_HEADER_SIZE] =
             bytes[SHARD_HEADER_SIZE..block_end].try_into().unwrap();
         let mut header = BlockHeader::decode(&raw_header).unwrap();
-        header.version = 1;
         header.encryption = EncryptionAlgorithm::None;
         header.key_salt = [0; 16];
         header.nonce_counter = 0;

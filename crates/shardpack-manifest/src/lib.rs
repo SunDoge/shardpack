@@ -278,12 +278,11 @@ pub fn validate_layout(manifest: &proto::LayoutManifest) -> Result<()> {
         recipe.container_format_version,
         recipe.directory_encoding.as_deref(),
     ) {
-        (None, None) | (Some(1), Some("fixed")) => {}
         (Some(2), Some("fixed" | "compact" | "auto")) => {}
         _ => {
             return Err(Error::Invalid {
                 field: "recipe.directory_encoding",
-                reason: "must be absent for legacy v1, fixed for explicit v1, or fixed/compact/auto for v2",
+                reason: "must declare container v2 with fixed, compact, or auto directories",
             });
         }
     }
@@ -574,8 +573,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
-                container_format_version: None,
-                directory_encoding: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,

@@ -43,8 +43,8 @@ pub struct MaterializeOptions {
     pub target_block_bytes: usize,
     pub block_codec: BlockCodec,
     pub zstd_level: i32,
-    /// `None` writes v1 fixed directories; `Some` writes v2 with this policy.
-    pub directory_encoding: Option<DirectoryEncoding>,
+    /// Directory policy for binary format v2.
+    pub directory_encoding: DirectoryEncoding,
     pub object_prefix: String,
     pub layout_prefix: String,
     pub builder_version: String,
@@ -64,7 +64,7 @@ impl Default for MaterializeOptions {
             target_block_bytes: 16 * 1024 * 1024,
             block_codec: BlockCodec::None,
             zstd_level: 1,
-            directory_encoding: None,
+            directory_encoding: DirectoryEncoding::Auto,
             object_prefix: "shards".into(),
             layout_prefix: "layouts".into(),
             builder_version: env!("CARGO_PKG_VERSION").into(),
@@ -166,22 +166,18 @@ async fn materialize_layout_inner<S: SourceReader>(
                 codec: options.block_codec,
                 zstd_level: options.zstd_level,
             };
-            let mut writer = match (&options.encryption, options.directory_encoding) {
-                (Some(encryption), Some(directory)) => ShardWriter::new_v2_encrypted(
+            let mut writer = match &options.encryption {
+                Some(encryption) => ShardWriter::new_encrypted_with_directory(
                     staging.as_file_mut(),
                     writer_options,
-                    directory,
+                    options.directory_encoding,
                     encryption.key.clone(),
                 ),
-                (None, Some(directory)) => {
-                    ShardWriter::new_v2(staging.as_file_mut(), writer_options, directory)
-                }
-                (Some(encryption), None) => ShardWriter::new_encrypted(
+                None => ShardWriter::new_with_directory(
                     staging.as_file_mut(),
                     writer_options,
-                    encryption.key.clone(),
+                    options.directory_encoding,
                 ),
-                (None, None) => ShardWriter::new(staging.as_file_mut(), writer_options),
             }
             .map_err(|source| Error::Format { source })?;
             let mut estimated_bytes = 0_u64;
@@ -259,8 +255,9 @@ async fn materialize_layout_inner<S: SourceReader>(
             .into(),
             shuffle_seed: options.offline_shuffle.map(|shuffle| shuffle.seed),
             max_shard_bytes: options.max_shard_bytes,
-            container_format_version: options.directory_encoding.map(|_| 2),
-            directory_encoding: options.directory_encoding.map(|encoding| {
+            container_format_version: Some(2),
+            directory_encoding: Some({
+                let encoding = options.directory_encoding;
                 match encoding {
                     DirectoryEncoding::Fixed => "fixed",
                     DirectoryEncoding::Compact => "compact",
@@ -813,7 +810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn materializes_v2_compact_with_the_same_content_fingerprint_as_v1() {
+    async fn materializes_compact_with_the_same_content_fingerprint_as_fixed() {
         let root = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
         let store = shardpack_storage::Store::filesystem(root.path()).unwrap();
@@ -827,13 +824,16 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let mut v1_source = Records(records().into_iter());
-        let v1 = materialize_layout(
-            &mut v1_source,
+        let mut fixed_source = Records(records().into_iter());
+        let fixed = materialize_layout(
+            &mut fixed_source,
             [0x91; 32],
             &store,
             staging.path(),
-            &MaterializeOptions::default(),
+            &MaterializeOptions {
+                directory_encoding: DirectoryEncoding::Fixed,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -844,15 +844,21 @@ mod tests {
             &store,
             staging.path(),
             &MaterializeOptions {
-                directory_encoding: Some(DirectoryEncoding::Compact),
+                directory_encoding: DirectoryEncoding::Compact,
                 ..Default::default()
             },
         )
         .await
         .unwrap();
 
-        assert_eq!(v2.layout.content_fingerprint, v1.layout.content_fingerprint);
-        assert_ne!(v2.layout.shards[0].shard_id, v1.layout.shards[0].shard_id);
+        assert_eq!(
+            v2.layout.content_fingerprint,
+            fixed.layout.content_fingerprint
+        );
+        assert_ne!(
+            v2.layout.shards[0].shard_id,
+            fixed.layout.shards[0].shard_id
+        );
         let recipe = v2.layout.recipe.as_ref().unwrap();
         assert_eq!(recipe.container_format_version, Some(2));
         assert_eq!(recipe.directory_encoding.as_deref(), Some("compact"));

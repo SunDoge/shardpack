@@ -325,10 +325,15 @@ pub unsafe extern "C" fn spk_writer_open_v2(
             zstd_level: level,
         };
         let writer = match unsafe { key(key_bytes) } {
-            Some(key) => {
-                ShardWriter::new_v2_encrypted(Stream(callbacks), options, directory_encoding, key)?
+            Some(key) => ShardWriter::new_encrypted_with_directory(
+                Stream(callbacks),
+                options,
+                directory_encoding,
+                key,
+            )?,
+            None => {
+                ShardWriter::new_with_directory(Stream(callbacks), options, directory_encoding)?
             }
-            None => ShardWriter::new_v2(Stream(callbacks), options, directory_encoding)?,
         };
         unsafe {
             *output = Box::into_raw(Box::new(WriterHandle {

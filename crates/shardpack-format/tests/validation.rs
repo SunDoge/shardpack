@@ -1,12 +1,18 @@
 use std::io::Cursor;
 
 use shardpack_format::{
-    AsyncShardReader, BLOCK_HEADER_SIZE, BlockHeader, ContentFingerprint, Error, RECORD_ENTRY_SIZE,
-    ReaderLimits, RecordEntry, SHARD_HEADER_SIZE, ShardReader, ShardWriter, WriterOptions,
+    AsyncShardReader, BLOCK_HEADER_SIZE, BlockHeader, ContentFingerprint, DirectoryEncoding, Error,
+    RECORD_ENTRY_SIZE, ReaderLimits, RecordEntry, SHARD_HEADER_SIZE, ShardReader, ShardWriter,
+    WriterOptions,
 };
 
 fn malformed_directory() -> Vec<u8> {
-    let mut writer = ShardWriter::new(Vec::new(), WriterOptions::default()).unwrap();
+    let mut writer = ShardWriter::new_with_directory(
+        Vec::new(),
+        WriterOptions::default(),
+        DirectoryEncoding::Fixed,
+    )
+    .unwrap();
     writer.add_record([1; 16], 7, b"first").unwrap();
     writer.add_record([2; 16], 9, b"second").unwrap();
     let mut bytes = writer.finish().unwrap().0;

@@ -4,7 +4,7 @@ use snafu::ResultExt;
 
 use crate::{
     BlockCodec, BlockHeader, ContentFingerprint, DirectoryEncoding, EncryptionAlgorithm,
-    FORMAT_VERSION, FORMAT_VERSION_V2, RECORD_ENTRY_SIZE, RecordEntry, Result, ShardHeader,
+    FORMAT_VERSION, RECORD_ENTRY_SIZE, RecordEntry, Result, ShardHeader,
     checksum::{crc32c, crc32c_slices},
     directory::encode_directory,
     encryption,
@@ -62,7 +62,7 @@ impl<W: Write> ShardWriter<W> {
             options,
             None,
             FORMAT_VERSION,
-            DirectoryEncoding::Fixed,
+            DirectoryEncoding::Auto,
         )
     }
 
@@ -76,19 +76,19 @@ impl<W: Write> ShardWriter<W> {
             options,
             Some(encryption_key),
             FORMAT_VERSION,
-            DirectoryEncoding::Fixed,
+            DirectoryEncoding::Auto,
         )
     }
 
-    pub fn new_v2(
+    pub fn new_with_directory(
         output: W,
         options: WriterOptions,
         directory_encoding: DirectoryEncoding,
     ) -> Result<Self> {
-        Self::new_inner(output, options, None, FORMAT_VERSION_V2, directory_encoding)
+        Self::new_inner(output, options, None, FORMAT_VERSION, directory_encoding)
     }
 
-    pub fn new_v2_encrypted(
+    pub fn new_encrypted_with_directory(
         output: W,
         options: WriterOptions,
         directory_encoding: DirectoryEncoding,
@@ -98,7 +98,7 @@ impl<W: Write> ShardWriter<W> {
             output,
             options,
             Some(encryption_key),
-            FORMAT_VERSION_V2,
+            FORMAT_VERSION,
             directory_encoding,
         )
     }
@@ -214,15 +214,8 @@ impl<W: Write> ShardWriter<W> {
             .map_err(|_| crate::Error::InvalidDirectory {
                 reason: "cannot allocate record directory",
             })?;
-        let compact = encode_directory(
-            &self.entries,
-            if self.format_version == FORMAT_VERSION_V2 {
-                self.directory_encoding
-            } else {
-                DirectoryEncoding::Fixed
-            },
-            &mut self.directory,
-        )?;
+        let compact =
+            encode_directory(&self.entries, self.directory_encoding, &mut self.directory)?;
         u32::try_from(self.directory.len()).map_err(|_| crate::Error::InvalidDirectory {
             reason: "directory exceeds u32 size",
         })?;

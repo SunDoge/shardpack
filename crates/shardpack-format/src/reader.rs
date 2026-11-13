@@ -483,7 +483,6 @@ mod tests {
             .try_into()
             .unwrap();
         let mut header = BlockHeader::decode(&raw).unwrap();
-        header.version = 1;
         header.encryption = crate::EncryptionAlgorithm::None;
         header.key_salt = [0; 16];
         header.nonce_counter = 0;

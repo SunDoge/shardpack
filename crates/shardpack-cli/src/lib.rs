@@ -194,7 +194,7 @@ enum Command {
         block_codec: Codec,
         #[usage(long, default = "3")]
         zstd_level: i32,
-        #[usage(long, value_enum, default = "v1")]
+        #[usage(long, value_enum, default = "auto")]
         directory_encoding: DirectoryOption,
     },
     /// Persistently protect a layout from GC.
@@ -239,7 +239,6 @@ enum Codec {
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum DirectoryOption {
     #[default]
-    V1,
     Fixed,
     Compact,
     Auto,
@@ -404,8 +403,8 @@ async fn run(cli: Cli) -> Result<()> {
                         block_codec: codec_name_for(block_codec).into(),
                         shuffle_seed: None,
                         max_shard_bytes,
-                        container_format_version: None,
-                        directory_encoding: None,
+                        container_format_version: Some(2),
+                        directory_encoding: Some("auto".into()),
                     },
                     builder_version: env!("CARGO_PKG_VERSION").into(),
                 },
@@ -441,10 +440,9 @@ async fn run(cli: Cli) -> Result<()> {
                 block_codec: block_codec.into(),
                 zstd_level,
                 directory_encoding: match directory_encoding {
-                    DirectoryOption::V1 => None,
-                    DirectoryOption::Fixed => Some(shardpack_format::DirectoryEncoding::Fixed),
-                    DirectoryOption::Compact => Some(shardpack_format::DirectoryEncoding::Compact),
-                    DirectoryOption::Auto => Some(shardpack_format::DirectoryEncoding::Auto),
+                    DirectoryOption::Fixed => shardpack_format::DirectoryEncoding::Fixed,
+                    DirectoryOption::Compact => shardpack_format::DirectoryEncoding::Compact,
+                    DirectoryOption::Auto => shardpack_format::DirectoryEncoding::Auto,
                 },
                 object_prefix,
                 layout_prefix,

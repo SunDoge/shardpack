@@ -90,21 +90,22 @@ fn block_invariants_hold_across_target_and_payload_sweeps() {
                     .collect();
                 let headers = round_trip(target, codec, &records);
                 for header in &headers {
-                    let directory = header.record_count as usize * 28;
+                    let fixed_directory_bound = header.record_count as usize * 28;
+                    let directory = header.directory_bytes as usize;
                     let body = header.stored_body_bytes as usize;
                     // Invariant 1: directory matches record count.
-                    assert_eq!(header.directory_bytes as usize, directory);
+                    assert!(directory <= fixed_directory_bound);
                     // Invariant 2: multi-record blocks never exceed target
                     // (raw directory + raw payload).
                     if header.record_count > 1 {
-                        let raw = directory + header.raw_payload_bytes as usize;
+                        let raw = fixed_directory_bound + header.raw_payload_bytes as usize;
                         assert!(
                             raw <= target,
                             "multi-record block raw size {raw} exceeds target {target}"
                         );
                     }
                     // Invariant 3: jumbo flag iff single record exceeding target.
-                    let raw = directory + header.raw_payload_bytes as usize;
+                    let raw = fixed_directory_bound + header.raw_payload_bytes as usize;
                     let jumbo = header.flags & 1 == 1;
                     assert_eq!(
                         jumbo,

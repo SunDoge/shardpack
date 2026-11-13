@@ -17,20 +17,20 @@ string fixtures = Path.Combine(root, "crates/shardpack-format/tests/data");
 byte[] Golden(string name) => Convert.FromHexString(string.Concat(File.ReadAllText(Path.Combine(fixtures, name)).Where(c => !char.IsWhiteSpace(c))));
 byte[] id = Enumerable.Range(0, 16).Select(i => (byte)i).ToArray();
 byte[] secondId = Enumerable.Range(0, 16).Select(i => (byte)(255 - i)).ToArray();
+byte[] goldenSecondId = id.ToArray(); goldenSecondId[0]++;
 
 // C# writer must emit the exact Rust plaintext golden bytes, not merely decode itself.
 using var plain = new MemoryStream();
-using (var writer = new ShardWriter(plain, new() { TargetBlockBytes = 1024 }, leaveOpen: true))
+using (var writer = new ShardWriter(plain, new() { TargetBlockBytes = 1024, DirectoryEncoding = DirectoryEncoding.Compact }, leaveOpen: true))
 {
     writer.Write(id, "alpha"u8, 0x11223344);
-    writer.Write(secondId, [0, 1, 2, 3], 0xaabbccdd);
+    writer.Write(goldenSecondId, "bravo"u8, 0x11223344);
     var summary = writer.Finish();
     Assert(summary.RecordCount == 2 && summary.BlockCount == 1 && summary.ByteSize == (ulong)plain.Length);
-    Assert(Convert.ToHexString(summary.ShardId) == "490504DD4B188F0B601B3FC6100F904CA725DCA43FED11C81987C5ED2C778D3A");
     Throws<InvalidOperationException>(() => writer.Finish());
     Throws<InvalidOperationException>(() => writer.Write(id, []));
 }
-Equal(plain.ToArray(), Golden("v1_none.hex"));
+Equal(plain.ToArray(), Golden("v2_none_compact.hex"));
 using (var reader = new ShardReader(new ChunkedStream(plain.ToArray())))
 {
     var first = reader.Read()!;
@@ -38,14 +38,14 @@ using (var reader = new ShardReader(new ChunkedStream(plain.ToArray())))
     Equal(first.Payload, "alpha"u8);
     Assert(first.Flags == 0x11223344);
     var second = reader.Read()!;
-    Equal(second.SampleId, secondId);
-    Equal(second.Payload, [0, 1, 2, 3]);
+    Equal(second.SampleId, goldenSecondId);
+    Equal(second.Payload, "bravo"u8);
     Assert(reader.Read() == null && reader.Read() == null);
     Equal(first.Payload, "alpha"u8); // previous record survives further reads
 }
 
 byte[] key = Enumerable.Repeat((byte)0x11, 32).ToArray();
-using (var reader = new ShardReader(new ChunkedStream(Golden("v1_aes256gcm.hex")), key))
+using (var reader = new ShardReader(new ChunkedStream(Golden("v2_aes256gcm_compact.hex")), key))
 {
     var record = reader.Read()!;
     Equal(record.SampleId, Enumerable.Repeat((byte)0x33, 16).ToArray());
@@ -55,11 +55,10 @@ using (var reader = new ShardReader(new ChunkedStream(Golden("v1_aes256gcm.hex")
 
 foreach (var codec in new[] { BlockCodec.None, BlockCodec.Zstd })
 foreach (bool encrypted in new[] { false, true })
-foreach (var format in new[] {
-    (ShardFormatVersion.V1, DirectoryEncoding.Fixed),
-    (ShardFormatVersion.V2, DirectoryEncoding.Fixed),
-    (ShardFormatVersion.V2, DirectoryEncoding.Compact),
-    (ShardFormatVersion.V2, DirectoryEncoding.Auto),
+foreach (var directoryEncoding in new[] {
+    DirectoryEncoding.Fixed,
+    DirectoryEncoding.Compact,
+    DirectoryEncoding.Auto,
 })
 {
     byte[] encryptionKey = encrypted ? key : [];
@@ -68,8 +67,7 @@ foreach (var format in new[] {
     using (var writer = new ShardWriter(new WriteOnlyStream(output), new() {
         TargetBlockBytes = 40,
         Codec = codec,
-        FormatVersion = format.Item1,
-        DirectoryEncoding = format.Item2,
+        DirectoryEncoding = directoryEncoding,
     }, encryptionKey))
     {
         writer.Write(id, []);
@@ -96,7 +94,7 @@ foreach (var format in new[] {
     }
 }
 
-using (var reader = new ShardReader(new ChunkedStream(Golden("v1_none.hex")),
+using (var reader = new ShardReader(new ChunkedStream(Golden("v2_none_compact.hex")),
     limits: new() { MaxRecordsPerBlock = 1 }))
     Throws<ShardPackException>(() => reader.Read());
 Throws<ArgumentException>(() => new ShardWriter(new MemoryStream(), key: new byte[31]));

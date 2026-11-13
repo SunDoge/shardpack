@@ -275,7 +275,7 @@ impl PyDatasetWriter {
 #[pymethods]
 impl PyDatasetWriter {
     #[new]
-    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, target_shard_bytes=1_073_741_824, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, directory_encoding="v1", object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
+    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, target_shard_bytes=1_073_741_824, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, directory_encoding="auto", object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         snapshot_id: &Bound<'_, PyBytes>,
@@ -327,13 +327,12 @@ impl PyDatasetWriter {
             }
         };
         let directory_encoding = match directory_encoding {
-            "v1" => None,
-            "fixed" => Some(DirectoryEncoding::Fixed),
-            "compact" => Some(DirectoryEncoding::Compact),
-            "auto" => Some(DirectoryEncoding::Auto),
+            "fixed" => DirectoryEncoding::Fixed,
+            "compact" => DirectoryEncoding::Compact,
+            "auto" => DirectoryEncoding::Auto,
             _ => {
                 return Err(PyValueError::new_err(
-                    "directory_encoding must be 'v1', 'fixed', 'compact', or 'auto'",
+                    "directory_encoding must be 'fixed', 'compact', or 'auto'",
                 ));
             }
         };

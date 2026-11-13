@@ -26,8 +26,10 @@ fn records() -> Vec<([u8; 16], u32, Vec<u8>)> {
         .collect()
 }
 
-fn write_v1(codec: BlockCodec) -> (Vec<u8>, shardpack_format::ShardSummary) {
-    let mut writer = ShardWriter::new(Vec::new(), options(codec)).unwrap();
+fn write_fixed(codec: BlockCodec) -> (Vec<u8>, shardpack_format::ShardSummary) {
+    let mut writer =
+        ShardWriter::new_with_directory(Vec::new(), options(codec), DirectoryEncoding::Fixed)
+            .unwrap();
     for (id, flags, payload) in records() {
         writer.add_record(id, flags, &payload).unwrap();
     }
@@ -38,7 +40,8 @@ fn write_v2(
     codec: BlockCodec,
     directory: DirectoryEncoding,
 ) -> (Vec<u8>, shardpack_format::ShardSummary) {
-    let mut writer = ShardWriter::new_v2(Vec::new(), options(codec), directory).unwrap();
+    let mut writer =
+        ShardWriter::new_with_directory(Vec::new(), options(codec), directory).unwrap();
     for (id, flags, payload) in records() {
         writer.add_record(id, flags, &payload).unwrap();
     }
@@ -63,9 +66,9 @@ fn first_block(bytes: &[u8]) -> BlockHeader {
 }
 
 #[test]
-fn v2_compact_round_trips_none_and_zstd_with_v1_fingerprint() {
+fn directory_modes_round_trip_with_identical_fingerprints() {
     for codec in [BlockCodec::None, BlockCodec::Zstd] {
-        let (v1, v1_summary) = write_v1(codec);
+        let (fixed, fixed_summary) = write_fixed(codec);
         for directory in [
             DirectoryEncoding::Fixed,
             DirectoryEncoding::Compact,
@@ -81,11 +84,10 @@ fn v2_compact_round_trips_none_and_zstd_with_v1_fingerprint() {
             assert_eq!(decode(v2), records());
             assert_eq!(
                 v2_summary.content_fingerprint,
-                v1_summary.content_fingerprint
+                fixed_summary.content_fingerprint
             );
-            assert_ne!(v2_summary.shard_id, v1_summary.shard_id);
         }
-        assert_eq!(decode(v1), records());
+        assert_eq!(decode(fixed), records());
     }
 }
 
@@ -99,7 +101,7 @@ fn auto_uses_compact_only_when_it_is_smaller() {
             < compact_header.record_count * shardpack_format::RECORD_ENTRY_SIZE as u32
     );
 
-    let mut writer = ShardWriter::new_v2(
+    let mut writer = ShardWriter::new_with_directory(
         Vec::new(),
         options(BlockCodec::None),
         DirectoryEncoding::Auto,
@@ -113,7 +115,7 @@ fn auto_uses_compact_only_when_it_is_smaller() {
 #[test]
 fn encrypted_v2_compact_round_trips_and_rejects_v1_derivation() {
     let key = EncryptionKey::new([0x31; 32]);
-    let mut writer = ShardWriter::new_v2_encrypted(
+    let mut writer = ShardWriter::new_encrypted_with_directory(
         Vec::new(),
         options(BlockCodec::Zstd),
         DirectoryEncoding::Compact,

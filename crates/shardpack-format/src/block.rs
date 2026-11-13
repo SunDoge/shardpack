@@ -62,11 +62,7 @@ impl BlockHeader {
                 reason: "block contains no records",
             });
         }
-        let supported_flags = if version == crate::FORMAT_VERSION_V2 {
-            3
-        } else {
-            1
-        };
+        let supported_flags = 3;
         if flags & !supported_flags != 0 || (flags & 1 == 1 && record_count != 1) {
             return Err(Error::InvalidBlockHeader {
                 reason: "invalid jumbo block flags",
@@ -94,7 +90,7 @@ impl BlockHeader {
 
     #[must_use]
     pub const fn compact_directory(&self) -> bool {
-        self.version == crate::FORMAT_VERSION_V2 && self.flags & 2 != 0
+        self.flags & 2 != 0
     }
 
     /// Validates the canonical salt and nonce sequence for an encrypted shard.
@@ -133,7 +129,7 @@ mod tests {
 
     fn header() -> BlockHeader {
         BlockHeader {
-            version: 1,
+            version: crate::FORMAT_VERSION,
             flags: 0,
             record_count: 1,
             directory_bytes: crate::RECORD_ENTRY_SIZE as u32,

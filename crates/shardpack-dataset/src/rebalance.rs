@@ -362,22 +362,18 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
                 codec: options.block_codec,
                 zstd_level: options.zstd_level,
             };
-            let mut writer = match (&options.encryption, options.directory_encoding) {
-                (Some(encryption), Some(directory)) => ShardWriter::new_v2_encrypted(
+            let mut writer = match &options.encryption {
+                Some(encryption) => ShardWriter::new_encrypted_with_directory(
                     staging.as_file_mut(),
                     writer_options,
-                    directory,
+                    options.directory_encoding,
                     encryption.key.clone(),
                 ),
-                (None, Some(directory)) => {
-                    ShardWriter::new_v2(staging.as_file_mut(), writer_options, directory)
-                }
-                (Some(encryption), None) => ShardWriter::new_encrypted(
+                None => ShardWriter::new_with_directory(
                     staging.as_file_mut(),
                     writer_options,
-                    encryption.key.clone(),
+                    options.directory_encoding,
                 ),
-                (None, None) => ShardWriter::new(staging.as_file_mut(), writer_options),
             }
             .map_err(|source| Error::Format { source })?;
             let mut estimated_bytes = 0_u64;
@@ -469,8 +465,9 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
             .into(),
             shuffle_seed: options.offline_shuffle.map(|shuffle| shuffle.seed),
             max_shard_bytes: options.max_shard_bytes,
-            container_format_version: options.directory_encoding.map(|_| 2),
-            directory_encoding: options.directory_encoding.map(|encoding| {
+            container_format_version: Some(2),
+            directory_encoding: Some({
+                let encoding = options.directory_encoding;
                 match encoding {
                     shardpack_format::DirectoryEncoding::Fixed => "fixed",
                     shardpack_format::DirectoryEncoding::Compact => "compact",
