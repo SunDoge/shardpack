@@ -236,6 +236,28 @@ Acceptance requires exact v1/v2 content-fingerprint equality, no material JPEG
 throughput regression in `Auto`, and a measured small-record storage benefit large
 enough to justify the additional parser surface.
 
+### Japanese Wikipedia text result
+
+On 2026-11-14, `benches/v2_repack.rs` repacked the existing Japanese Wikipedia
+dataset using identical logical records, 1-MiB target blocks, Zstd level 1, and
+the original 20-shard boundaries. The machine used an Intel Core Ultra 9 285K.
+Reads were local sequential reads against the Linux page cache, so the throughput
+numbers are useful for comparing parser overhead, not storage-device cold-read
+performance.
+
+| Mode | Stored bytes | Directory bytes | Bytes/record | Write Mrec/s | Read Mrec/s |
+|---|---:|---:|---:|---:|---:|
+| v1 fixed | 701,534,063 | 279,385,456 | 28.000 | 1.541 | 8.908 |
+| v2 fixed | 701,534,063 | 279,385,456 | 28.000 | 1.545 | 8.854 |
+| v2 compact | 434,956,121 | 12,807,514 | 1.284 | 1.566 | 9.099 |
+| v2 auto | 434,956,121 | 12,807,514 | 1.284 | 1.561 | 9.131 |
+
+All four outputs contained 9,978,052 records in 1,308 blocks and produced the
+same content fingerprint. Compact/auto reduced complete storage by 266,577,942
+bytes (38.00%) without changing record granularity. The compact result is also
+26,448,945 bytes smaller than the earlier 32-sequence grouped dataset while
+retaining per-sequence shuffle, filtering, checkpoint, and identity semantics.
+
 ## Implementation status
 
 Completed:

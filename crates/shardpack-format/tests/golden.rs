@@ -1,8 +1,6 @@
 use std::io::Cursor;
 
-use shardpack_format::{
-    BlockCodec, DirectoryEncoding, ShardReader, ShardWriter, WriterOptions,
-};
+use shardpack_format::{BlockCodec, DirectoryEncoding, ShardReader, ShardWriter, WriterOptions};
 
 fn golden_shard() -> Vec<u8> {
     let mut writer = ShardWriter::new(
