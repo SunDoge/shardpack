@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
-    BLOCK_HEADER_SIZE, BlockHeader, ContentFingerprint, Error, RECORD_ENTRY_SIZE, ReaderLimits,
-    Record, RecordEntry, Result, SHARD_HEADER_SIZE, ShardHeader, checksum::crc32c, encryption,
+    BLOCK_HEADER_SIZE, BlockHeader, ContentFingerprint, Error, ReaderLimits, Record, Result,
+    SHARD_HEADER_SIZE, ShardHeader, checksum::crc32c, directory::decode_directory, encryption,
 };
 
 pub struct AsyncShardReader<R> {
@@ -26,6 +26,7 @@ pub struct AsyncShardReader<R> {
     decompressor: zrip::DecompressContext,
     stored_buffer: crate::reusable_buffer::ReusableBuffer,
     decoded_buffer: crate::reusable_buffer::ReusableBuffer,
+    format_version: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +88,7 @@ impl<R: AsyncRead + Unpin> AsyncShardReader<R> {
             decompressor: zrip::DecompressContext::new(),
             stored_buffer: crate::reusable_buffer::ReusableBuffer::default(),
             decoded_buffer: crate::reusable_buffer::ReusableBuffer::default(),
+            format_version: Some(header.version),
         })
     }
 
@@ -137,6 +139,7 @@ impl<R: AsyncRead + Unpin> AsyncShardReader<R> {
             decompressor: zrip::DecompressContext::new(),
             stored_buffer: crate::reusable_buffer::ReusableBuffer::default(),
             decoded_buffer: crate::reusable_buffer::ReusableBuffer::default(),
+            format_version: None,
         }
     }
 
@@ -248,6 +251,15 @@ impl<R: AsyncRead + Unpin> AsyncShardReader<R> {
             .await
             .map_err(map_block_read_error)?;
         let header = BlockHeader::decode(&raw_header)?;
+        if self
+            .format_version
+            .is_some_and(|version| version != header.version)
+        {
+            return Err(Error::InvalidBlockHeader {
+                reason: "block version differs within shard",
+            });
+        }
+        self.format_version = Some(header.version);
         if self.block_count == u32::MAX {
             return Err(Error::ResourceLimit {
                 field: "block_count",
@@ -267,17 +279,7 @@ impl<R: AsyncRead + Unpin> AsyncShardReader<R> {
             return Err(Error::MissingDecryptionKey);
         }
         self.limits.validate_header(&header)?;
-        let expected_directory = usize::try_from(header.record_count)
-            .expect("u32 fits usize")
-            .checked_mul(RECORD_ENTRY_SIZE)
-            .ok_or(Error::InvalidDirectory {
-                reason: "directory size overflow",
-            })?;
-        if header.directory_bytes as usize != expected_directory {
-            return Err(Error::InvalidDirectory {
-                reason: "directory size does not match record count",
-            });
-        }
+        let expected_directory = header.directory_bytes as usize;
         let stored_body_size =
             usize::try_from(header.stored_body_bytes).map_err(|_| Error::InvalidBlockHeader {
                 reason: "stored block body too large for platform",
@@ -305,7 +307,7 @@ impl<R: AsyncRead + Unpin> AsyncShardReader<R> {
                     .decryption_key
                     .as_ref()
                     .ok_or(Error::MissingDecryptionKey)?
-                    .derive_for_shard(&header.key_salt);
+                    .derive_for_shard(&header.key_salt, header.version);
                 self.derived_decryption_key = Some((header.key_salt, key));
             }
             let key = &self
@@ -341,12 +343,11 @@ impl<R: AsyncRead + Unpin> AsyncShardReader<R> {
             &mut self.decompressor,
             &mut self.decoded_buffer,
         )?;
+        let entries =
+            decode_directory(&directory, header.record_count, header.compact_directory())?;
         let mut offset = 0_usize;
-        let (entries, remainder) = directory.as_chunks::<RECORD_ENTRY_SIZE>();
-        debug_assert!(remainder.is_empty());
         self.pending.reserve(entries.len());
-        for raw_entry in entries {
-            let entry = RecordEntry::decode(raw_entry)?;
+        for entry in entries {
             let payload_size =
                 usize::try_from(entry.payload_size).map_err(|_| Error::InvalidDirectory {
                     reason: "record size exceeds addressable memory",

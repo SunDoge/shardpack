@@ -1,10 +1,15 @@
-# ShardPack binary format v2: compact directory draft
+# ShardPack binary format v2: compact directory
 
 ## Status
 
-This is a design draft. It does not authorize a v2 writer or reader and does not
-change the v1 wire format. Implementation starts only after fixtures, resource
-limits, and the benchmark acceptance criteria below are agreed.
+V2 reader and writer support is implemented on the
+`design/binary-format-v2-compact-directory` branch. The v1 wire format and the
+default writer behavior remain unchanged. Rust, Python, C ABI, and .NET writer
+entry points can opt into v2 with fixed, compact, or auto directory encoding.
+
+The format implementation, manifest compatibility, plain/encrypted golden
+vectors, and cross-layer round trips are covered by tests. `Auto` remains
+experimental until the benchmark matrix below is complete.
 
 The v2 scope is deliberately narrow: add a structurally encoded compact record
 directory. Directory compression is out of scope. Payload codecs remain
@@ -189,9 +194,8 @@ and payload bytes therefore preserves the aggregate content fingerprint. Changin
 the container version does not create a new logical snapshot.
 
 `LayoutRecipe` must record the container format version and requested directory
-encoding. Existing manifests with absent fields are interpreted as container v1
-with fixed directories. This protobuf evolution must receive its own compatibility
-fixture before implementation; it is not part of this draft's wire-format change.
+encoding. The protobuf fields are optional, so existing golden manifests remain
+byte-stable; absent fields mean container v1 with fixed directories.
 
 ## S3, caching, and encryption
 
@@ -202,7 +206,8 @@ datasets should see little size change.
 
 Encryption still seals the encoded directory and stored payload together. V2 must
 use a version-specific key-derivation context string while retaining the same
-salt/counter/AAD construction. Plain and encrypted v2 golden vectors are required.
+salt/counter/AAD construction. Plain and encrypted v2 golden vectors live under
+`crates/shardpack-format/tests/data`.
 
 Cache keys remain exact ShardIds. A v1-to-v2 rebalance creates new immutable cache
 objects and a new layout, never an in-place rewrite.
@@ -231,13 +236,18 @@ Acceptance requires exact v1/v2 content-fingerprint equality, no material JPEG
 throughput regression in `Auto`, and a measured small-record storage benefit large
 enough to justify the additional parser surface.
 
-## Implementation sequence
+## Implementation status
 
-1. Freeze this document and add generated compact-directory property tests.
-2. Implement a standalone compact directory encoder/decoder with fuzz targets.
-3. Add v2 plain golden vectors and corruption/truncation tests.
-4. Integrate reader support before exposing writer support.
-5. Add encrypted golden vectors and block-boundary recovery tests.
-6. Add manifest recipe fields and v1-to-v2 rebalance validation.
-7. Run the benchmark matrix and decide whether `Auto` is production-ready.
-8. Expose matching Rust, Python, and .NET options only after compatibility tests.
+Completed:
+
+1. Compact directory encoder/decoder with canonical-varint and malformed-input tests.
+2. V1/v2 sync and async readers, including block-boundary recovery.
+3. V2 writers with `Fixed`, `Compact`, and deterministic `Auto` policies.
+4. Plain and independently constructed encrypted golden vectors.
+5. Optional manifest recipe fields with legacy golden-manifest compatibility.
+6. Rust dataset/rebalance, Python, C ABI, and .NET writer options.
+
+Remaining before declaring `Auto` production-ready:
+
+1. Add continuous fuzz targets for compact directory parsing.
+2. Run and publish the complete benchmark matrix above, including S3-compatible reads.

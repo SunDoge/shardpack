@@ -127,6 +127,7 @@ class DatasetWriter:
         target_block_bytes: int = 16_777_216,
         block_codec: str = "none",
         zstd_level: int = 1,
+        directory_encoding: str = "v1",
         object_prefix: str = "shards",
         layout_prefix: str = "layouts",
         queue_batches: int = 2,

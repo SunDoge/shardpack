@@ -37,7 +37,7 @@ pub fn plaintext_block(
     if crc32c(&stored_body) != header.payload_crc32c {
         return Err(Error::PayloadChecksumMismatch);
     }
-    let key = master_key.derive_for_shard(&header.key_salt);
+    let key = master_key.derive_for_shard(&header.key_salt, header.version);
     encryption::decrypt(
         &key,
         &encryption::block_nonce(header.nonce_counter),

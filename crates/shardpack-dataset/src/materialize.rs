@@ -4,7 +4,8 @@ use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
 use prost::Message;
 use shardpack_format::{
-    BlockCodec, ContentFingerprint, EncryptionKey, ShardSummary, ShardWriter, WriterOptions,
+    BlockCodec, ContentFingerprint, DirectoryEncoding, EncryptionKey, ShardSummary, ShardWriter,
+    WriterOptions,
 };
 use shardpack_manifest::{layout_id, proto};
 use shardpack_storage::{Error as StorageError, Store, TempfilePublication};
@@ -42,6 +43,8 @@ pub struct MaterializeOptions {
     pub target_block_bytes: usize,
     pub block_codec: BlockCodec,
     pub zstd_level: i32,
+    /// `None` writes v1 fixed directories; `Some` writes v2 with this policy.
+    pub directory_encoding: Option<DirectoryEncoding>,
     pub object_prefix: String,
     pub layout_prefix: String,
     pub builder_version: String,
@@ -61,6 +64,7 @@ impl Default for MaterializeOptions {
             target_block_bytes: 16 * 1024 * 1024,
             block_codec: BlockCodec::None,
             zstd_level: 1,
+            directory_encoding: None,
             object_prefix: "shards".into(),
             layout_prefix: "layouts".into(),
             builder_version: env!("CARGO_PKG_VERSION").into(),
@@ -162,14 +166,22 @@ async fn materialize_layout_inner<S: SourceReader>(
                 codec: options.block_codec,
                 zstd_level: options.zstd_level,
             };
-            let mut writer = if let Some(encryption) = &options.encryption {
-                ShardWriter::new_encrypted(
+            let mut writer = match (&options.encryption, options.directory_encoding) {
+                (Some(encryption), Some(directory)) => ShardWriter::new_v2_encrypted(
+                    staging.as_file_mut(),
+                    writer_options,
+                    directory,
+                    encryption.key.clone(),
+                ),
+                (None, Some(directory)) => {
+                    ShardWriter::new_v2(staging.as_file_mut(), writer_options, directory)
+                }
+                (Some(encryption), None) => ShardWriter::new_encrypted(
                     staging.as_file_mut(),
                     writer_options,
                     encryption.key.clone(),
-                )
-            } else {
-                ShardWriter::new(staging.as_file_mut(), writer_options)
+                ),
+                (None, None) => ShardWriter::new(staging.as_file_mut(), writer_options),
             }
             .map_err(|source| Error::Format { source })?;
             let mut estimated_bytes = 0_u64;
@@ -247,6 +259,15 @@ async fn materialize_layout_inner<S: SourceReader>(
             .into(),
             shuffle_seed: options.offline_shuffle.map(|shuffle| shuffle.seed),
             max_shard_bytes: options.max_shard_bytes,
+            container_format_version: options.directory_encoding.map(|_| 2),
+            directory_encoding: options.directory_encoding.map(|encoding| {
+                match encoding {
+                    DirectoryEncoding::Fixed => "fixed",
+                    DirectoryEncoding::Compact => "compact",
+                    DirectoryEncoding::Auto => "auto",
+                }
+                .to_owned()
+            }),
         }),
         portability: options.portability as i32,
         durability: options.durability as i32,
@@ -642,6 +663,7 @@ mod tests {
     use crate::{EncodedRecord, Result, SourceReader};
     use bytes::Bytes;
     use prost::Message;
+    use shardpack_format::DirectoryEncoding;
     use shardpack_manifest::proto;
 
     struct Records(std::vec::IntoIter<EncodedRecord>);
@@ -788,6 +810,63 @@ mod tests {
             reader.next_record().await.unwrap().unwrap().payload,
             "private"
         );
+    }
+
+    #[tokio::test]
+    async fn materializes_v2_compact_with_the_same_content_fingerprint_as_v1() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let store = shardpack_storage::Store::filesystem(root.path()).unwrap();
+        let records = || {
+            (0..32_u128)
+                .map(|value| EncodedRecord {
+                    sample_id: (10_000 + value).to_le_bytes(),
+                    flags: u32::from(value % 7 == 0),
+                    payload: Bytes::from(vec![value as u8; 20 + value as usize]),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut v1_source = Records(records().into_iter());
+        let v1 = materialize_layout(
+            &mut v1_source,
+            [0x91; 32],
+            &store,
+            staging.path(),
+            &MaterializeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut v2_source = Records(records().into_iter());
+        let v2 = materialize_layout(
+            &mut v2_source,
+            [0x91; 32],
+            &store,
+            staging.path(),
+            &MaterializeOptions {
+                directory_encoding: Some(DirectoryEncoding::Compact),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(v2.layout.content_fingerprint, v1.layout.content_fingerprint);
+        assert_ne!(v2.layout.shards[0].shard_id, v1.layout.shards[0].shard_id);
+        let recipe = v2.layout.recipe.as_ref().unwrap();
+        assert_eq!(recipe.container_format_version, Some(2));
+        assert_eq!(recipe.directory_encoding.as_deref(), Some("compact"));
+
+        let object_key = &shardpack_manifest::object_location(&v2.layout.shards[0]).object_key;
+        let object = store.open_reader(object_key).await.unwrap();
+        let mut reader = shardpack_format::AsyncShardReader::new(object)
+            .await
+            .unwrap();
+        let mut count = 0;
+        while reader.next_record().await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 32);
     }
 
     #[tokio::test]

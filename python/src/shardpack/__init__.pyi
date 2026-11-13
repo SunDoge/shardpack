@@ -1,5 +1,6 @@
 from os import PathLike
 from types import TracebackType
+from typing import Self
 
 from ._native import EpochScheduler as EpochScheduler
 from ._native import Record as Record
@@ -67,6 +68,7 @@ class DatasetWriter:
         target_block_bytes: int = 16_777_216,
         block_codec: str = "none",
         zstd_level: int = 1,
+        directory_encoding: str = "v1",
         object_prefix: str = "shards",
         layout_prefix: str = "layouts",
         queue_batches: int = 2,
@@ -85,7 +87,7 @@ class DatasetWriter:
     ) -> int: ...
     def finish(self) -> str: ...
     def abort(self) -> None: ...
-    def __enter__(self) -> DatasetWriter: ...
+    def __enter__(self) -> Self: ...
     def __exit__(
         self,
         exc_type: type[BaseException] | None,

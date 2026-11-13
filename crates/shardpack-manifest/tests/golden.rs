@@ -68,6 +68,8 @@ fn layout_fixture() -> proto::LayoutManifest {
             block_codec: "none".into(),
             shuffle_seed: None,
             max_shard_bytes: None,
+            container_format_version: None,
+            directory_encoding: None,
         }),
         portability: proto::Portability::SelfContained as i32,
         durability: proto::Durability::Durable as i32,

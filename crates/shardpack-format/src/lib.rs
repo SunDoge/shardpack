@@ -17,7 +17,7 @@ mod writer;
 pub use async_reader::{AsyncReaderPosition, AsyncShardReader};
 pub use block::{BLOCK_HEADER_SIZE, BlockHeader};
 pub use compression::BlockCodec;
-pub use directory::{RECORD_ENTRY_SIZE, RecordEntry};
+pub use directory::{DirectoryEncoding, RECORD_ENTRY_SIZE, RecordEntry};
 pub use encryption::{EncryptionAlgorithm, EncryptionKey};
 pub use error::{Error, Result};
 pub use fingerprint::ContentFingerprint;
@@ -28,6 +28,11 @@ pub use transcode::{plaintext_block, plaintext_shard_header};
 pub use writer::{ShardSummary, ShardWriter, WriterOptions};
 
 pub const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION_V2: u16 = 2;
+
+pub(crate) fn supported_format_version(version: u16) -> bool {
+    matches!(version, FORMAT_VERSION | FORMAT_VERSION_V2)
+}
 
 mod error {
     #[derive(Debug, snafu::Snafu)]

@@ -362,14 +362,22 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
                 codec: options.block_codec,
                 zstd_level: options.zstd_level,
             };
-            let mut writer = if let Some(encryption) = &options.encryption {
-                ShardWriter::new_encrypted(
+            let mut writer = match (&options.encryption, options.directory_encoding) {
+                (Some(encryption), Some(directory)) => ShardWriter::new_v2_encrypted(
+                    staging.as_file_mut(),
+                    writer_options,
+                    directory,
+                    encryption.key.clone(),
+                ),
+                (None, Some(directory)) => {
+                    ShardWriter::new_v2(staging.as_file_mut(), writer_options, directory)
+                }
+                (Some(encryption), None) => ShardWriter::new_encrypted(
                     staging.as_file_mut(),
                     writer_options,
                     encryption.key.clone(),
-                )
-            } else {
-                ShardWriter::new(staging.as_file_mut(), writer_options)
+                ),
+                (None, None) => ShardWriter::new(staging.as_file_mut(), writer_options),
             }
             .map_err(|source| Error::Format { source })?;
             let mut estimated_bytes = 0_u64;
@@ -461,6 +469,15 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
             .into(),
             shuffle_seed: options.offline_shuffle.map(|shuffle| shuffle.seed),
             max_shard_bytes: options.max_shard_bytes,
+            container_format_version: options.directory_encoding.map(|_| 2),
+            directory_encoding: options.directory_encoding.map(|encoding| {
+                match encoding {
+                    shardpack_format::DirectoryEncoding::Fixed => "fixed",
+                    shardpack_format::DirectoryEncoding::Compact => "compact",
+                    shardpack_format::DirectoryEncoding::Auto => "auto",
+                }
+                .to_owned()
+            }),
         }),
         portability: options.portability as i32,
         durability: options.durability as i32,

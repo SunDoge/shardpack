@@ -23,7 +23,7 @@ use shardpack_dataset::{
     MaterializeEncryption, MaterializeOptions, Result as DatasetResult, SourceReader,
     materialize_layout,
 };
-use shardpack_format::BlockCodec;
+use shardpack_format::{BlockCodec, DirectoryEncoding};
 use shardpack_manifest::proto;
 use shardpack_runtime::{
     DatasetReader, DistributedContext, EncodedRecord, NetworkPrefetch, RuntimeMetrics,
@@ -275,7 +275,7 @@ impl PyDatasetWriter {
 #[pymethods]
 impl PyDatasetWriter {
     #[new]
-    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, target_shard_bytes=1_073_741_824, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
+    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, target_shard_bytes=1_073_741_824, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, directory_encoding="v1", object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         snapshot_id: &Bound<'_, PyBytes>,
@@ -288,6 +288,7 @@ impl PyDatasetWriter {
         target_block_bytes: usize,
         block_codec: &str,
         zstd_level: i32,
+        directory_encoding: &str,
         object_prefix: &str,
         layout_prefix: &str,
         queue_batches: usize,
@@ -325,6 +326,17 @@ impl PyDatasetWriter {
                 ));
             }
         };
+        let directory_encoding = match directory_encoding {
+            "v1" => None,
+            "fixed" => Some(DirectoryEncoding::Fixed),
+            "compact" => Some(DirectoryEncoding::Compact),
+            "auto" => Some(DirectoryEncoding::Auto),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "directory_encoding must be 'v1', 'fixed', 'compact', or 'auto'",
+                ));
+            }
+        };
         let encryption = parse_encryption(encryption_key_id, encryption_key, encryption_key_path)?
             .map(|(key_id, key)| MaterializeEncryption { key_id, key });
         std::fs::create_dir_all(&staging_dir).map_err(runtime_error)?;
@@ -342,6 +354,7 @@ impl PyDatasetWriter {
             target_block_bytes,
             block_codec,
             zstd_level,
+            directory_encoding,
             object_prefix: object_prefix.to_owned(),
             layout_prefix: layout_prefix.to_owned(),
             encryption,

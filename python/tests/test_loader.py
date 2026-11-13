@@ -392,6 +392,48 @@ def test_buffer_writer_materializes_numpy_batches(tmp_path: Path) -> None:
     }
 
 
+def test_buffer_writer_round_trips_v2_compact_shards(tmp_path: Path) -> None:
+    object_root = tmp_path / "objects"
+    config = {
+        "version": 1,
+        "default_store": "local",
+        "stores": {"local": {"type": "filesystem", "root": object_root}},
+    }
+    writer = shardpack.DatasetWriter(
+        bytes([0x62]) * 32,
+        tmp_path / "staging",
+        config=config,
+        directory_encoding="compact",
+    )
+    assert (
+        writer.write_batch(
+            b"alphabetagamma",
+            np.array([0, 5, 9, 14], dtype=np.uint64),
+            np.stack([np.arange(16, dtype=np.uint8) + value for value in range(3)]),
+        )
+        == 3
+    )
+    layout_key = writer.finish()
+
+    records = list(shardpack.Dataset(layout_key, config=config).records())
+    assert [bytes(record.payload) for record in records] == [b"alpha", b"beta", b"gamma"]
+
+
+def test_buffer_writer_rejects_unknown_directory_encoding(tmp_path: Path) -> None:
+    config = {
+        "version": 1,
+        "default_store": "local",
+        "stores": {"local": {"type": "filesystem", "root": tmp_path / "objects"}},
+    }
+    with pytest.raises(ValueError, match="directory_encoding"):
+        shardpack.DatasetWriter(
+            bytes([0x62]) * 32,
+            tmp_path / "staging",
+            config=config,
+            directory_encoding="compressed",
+        )
+
+
 def test_buffer_writer_aborts_exceptional_context_without_publishing(tmp_path: Path) -> None:
     object_root = tmp_path / "objects"
     config = {

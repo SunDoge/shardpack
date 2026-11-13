@@ -274,6 +274,19 @@ pub fn validate_layout(manifest: &proto::LayoutManifest) -> Result<()> {
             reason: "unsupported codec",
         });
     }
+    match (
+        recipe.container_format_version,
+        recipe.directory_encoding.as_deref(),
+    ) {
+        (None, None) | (Some(1), Some("fixed")) => {}
+        (Some(2), Some("fixed" | "compact" | "auto")) => {}
+        _ => {
+            return Err(Error::Invalid {
+                field: "recipe.directory_encoding",
+                reason: "must be absent for legacy v1, fixed for explicit v1, or fixed/compact/auto for v2",
+            });
+        }
+    }
     if proto::Portability::try_from(manifest.portability)
         .ok()
         .is_none_or(|value| value == proto::Portability::Unspecified)
@@ -561,6 +574,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: None,
+                directory_encoding: None,
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -585,6 +600,46 @@ mod tests {
         assert!(validate_layout(&manifest).is_ok());
         manifest.content_fingerprint.as_mut().unwrap().accumulator_a[0] ^= 1;
         assert!(validate_layout(&manifest).is_err());
+    }
+
+    #[test]
+    fn layout_validates_container_version_and_directory_encoding_together() {
+        let mut manifest = proto::LayoutManifest {
+            snapshot_id: vec![1; 32],
+            builder_version: "test-builder".into(),
+            recipe: Some(proto::LayoutRecipe {
+                target_shard_bytes: 10,
+                target_block_bytes: 5,
+                block_codec: "none".into(),
+                shuffle_seed: None,
+                max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("compact".into()),
+            }),
+            portability: proto::Portability::SelfContained as i32,
+            durability: proto::Durability::Durable as i32,
+            content_fingerprint: Some(fingerprint(0, 0)),
+            state: proto::LayoutState::Complete as i32,
+            ..Default::default()
+        };
+        manifest.layout_id = layout_id(&manifest).0.to_vec();
+        assert!(validate_layout(&manifest).is_ok());
+
+        for (version, encoding) in [
+            (Some(1), Some("compact")),
+            (Some(2), Some("zstd")),
+            (Some(2), None),
+            (None, Some("fixed")),
+            (Some(3), Some("compact")),
+        ] {
+            let recipe = manifest.recipe.as_mut().unwrap();
+            recipe.container_format_version = version;
+            recipe.directory_encoding = encoding.map(str::to_owned);
+            assert!(
+                validate_layout(&manifest).is_err(),
+                "{version:?} {encoding:?}"
+            );
+        }
     }
 
     #[test]

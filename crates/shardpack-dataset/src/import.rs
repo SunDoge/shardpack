@@ -294,6 +294,8 @@ mod tests {
                     block_codec: "none".into(),
                     shuffle_seed: None,
                     max_shard_bytes: None,
+                    container_format_version: None,
+                    directory_encoding: None,
                 },
                 builder_version: "import-test".into(),
             },

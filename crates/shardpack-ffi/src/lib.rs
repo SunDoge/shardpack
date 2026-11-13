@@ -6,7 +6,8 @@
 //! unfinished writers; callers must explicitly finish to flush the last block.
 
 use shardpack_format::{
-    BlockCodec, EncryptionKey, ReaderLimits, Record, ShardReader, ShardWriter, WriterOptions,
+    BlockCodec, DirectoryEncoding, EncryptionKey, ReaderLimits, Record, ShardReader, ShardWriter,
+    WriterOptions,
 };
 use std::{
     cell::RefCell,
@@ -279,6 +280,66 @@ pub unsafe extern "C" fn spk_writer_open(
     })
 }
 
+/// Opens a binary-format-v2 writer with an independent compact-directory policy.
+/// Directory encoding values are 0=fixed, 1=compact, 2=auto.
+///
+/// # Safety
+/// The callback and key-pointer requirements are identical to [`spk_writer_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spk_writer_open_v2(
+    callbacks: StreamCallbacks,
+    key_bytes: *const u8,
+    block_bytes: usize,
+    codec: u8,
+    level: i32,
+    directory_encoding: u8,
+    output: *mut *mut WriterHandle,
+) -> i32 {
+    boundary(|| {
+        if output.is_null() {
+            return Err(Error::Invalid {
+                reason: "null writer output",
+            });
+        }
+        unsafe {
+            *output = std::ptr::null_mut();
+        }
+        if block_bytes == 0 || callbacks.write.is_none() || callbacks.flush.is_none() {
+            return Err(Error::Invalid {
+                reason: "invalid writer options or callbacks",
+            });
+        }
+        let directory_encoding = match directory_encoding {
+            0 => DirectoryEncoding::Fixed,
+            1 => DirectoryEncoding::Compact,
+            2 => DirectoryEncoding::Auto,
+            _ => {
+                return Err(Error::Invalid {
+                    reason: "invalid directory encoding",
+                });
+            }
+        };
+        let options = WriterOptions {
+            target_block_bytes: block_bytes,
+            codec: BlockCodec::try_from(codec)?,
+            zstd_level: level,
+        };
+        let writer = match unsafe { key(key_bytes) } {
+            Some(key) => {
+                ShardWriter::new_v2_encrypted(Stream(callbacks), options, directory_encoding, key)?
+            }
+            None => ShardWriter::new_v2(Stream(callbacks), options, directory_encoding)?,
+        };
+        unsafe {
+            *output = Box::into_raw(Box::new(WriterHandle {
+                writer: Some(writer),
+                failed: false,
+            }));
+        }
+        Ok(0)
+    })
+}
+
 /// # Safety
 /// Handle is live and exclusively held. ID points to 16 bytes; payload is readable
 /// for `length` bytes (may be null only when length is zero).
@@ -416,6 +477,12 @@ mod tests {
             assert!(reader.is_null());
             assert_eq!(
                 spk_writer_open(callbacks, std::ptr::null(), 1024, 0, 1, &mut writer),
+                -1
+            );
+            assert!(writer.is_null());
+            writer = std::ptr::dangling_mut::<WriterHandle>();
+            assert_eq!(
+                spk_writer_open_v2(callbacks, std::ptr::null(), 1024, 0, 1, 1, &mut writer),
                 -1
             );
             assert!(writer.is_null());

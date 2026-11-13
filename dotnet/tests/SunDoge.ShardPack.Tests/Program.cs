@@ -55,11 +55,22 @@ using (var reader = new ShardReader(new ChunkedStream(Golden("v1_aes256gcm.hex")
 
 foreach (var codec in new[] { BlockCodec.None, BlockCodec.Zstd })
 foreach (bool encrypted in new[] { false, true })
+foreach (var format in new[] {
+    (ShardFormatVersion.V1, DirectoryEncoding.Fixed),
+    (ShardFormatVersion.V2, DirectoryEncoding.Fixed),
+    (ShardFormatVersion.V2, DirectoryEncoding.Compact),
+    (ShardFormatVersion.V2, DirectoryEncoding.Auto),
+})
 {
     byte[] encryptionKey = encrypted ? key : [];
     using var output = new MemoryStream();
     // A non-seekable write stream proves neither Length nor Position is needed.
-    using (var writer = new ShardWriter(new WriteOnlyStream(output), new() { TargetBlockBytes = 40, Codec = codec }, encryptionKey))
+    using (var writer = new ShardWriter(new WriteOnlyStream(output), new() {
+        TargetBlockBytes = 40,
+        Codec = codec,
+        FormatVersion = format.Item1,
+        DirectoryEncoding = format.Item2,
+    }, encryptionKey))
     {
         writer.Write(id, []);
         writer.Write(secondId, new byte[1024]); // jumbo block
