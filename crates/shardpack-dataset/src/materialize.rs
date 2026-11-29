@@ -1,14 +1,17 @@
 use std::{io::Write, path::Path};
 
 use bytes::Bytes;
-use futures_util::{TryStreamExt, stream};
+use futures_util::TryStreamExt;
 use prost::Message;
 use shardpack_format::{
     BlockCodec, ContentFingerprint, DirectoryEncoding, EncryptionKey, ShardSummary, ShardWriter,
     WriterOptions,
 };
 use shardpack_manifest::{layout_id, proto};
-use shardpack_storage::{Error as StorageError, Store, TempfilePublication};
+use shardpack_storage::{
+    Error as StorageError, ImmutableObjectHeaders, ImmutableWriteOptions, Store,
+    TempfilePublication,
+};
 
 use crate::shuffle::ShuffledSource;
 use crate::{EncodedRecord, Error, Result, SourceReader};
@@ -53,6 +56,8 @@ pub struct MaterializeOptions {
     pub offline_shuffle: Option<OfflineShuffleOptions>,
     pub missing_data_policy: MissingDataPolicy,
     pub encryption: Option<MaterializeEncryption>,
+    /// Use B2-compatible content-addressed writes and cache eligible ciphertext.
+    pub cloudflare_b2_publication: bool,
 }
 
 impl Default for MaterializeOptions {
@@ -73,6 +78,20 @@ impl Default for MaterializeOptions {
             offline_shuffle: None,
             missing_data_policy: MissingDataPolicy::Fail,
             encryption: None,
+            cloudflare_b2_publication: false,
+        }
+    }
+}
+
+impl MaterializeOptions {
+    /// Size shards for complete-object caching through Cloudflare and B2.
+    #[must_use]
+    pub fn cloudflare_b2() -> Self {
+        Self {
+            target_shard_bytes: 384 * 1024 * 1024,
+            max_shard_bytes: Some(480 * 1024 * 1024),
+            cloudflare_b2_publication: true,
+            ..Self::default()
         }
     }
 }
@@ -219,14 +238,7 @@ async fn materialize_layout_inner<S: SourceReader>(
         };
 
         let key = shard_object_key(&options.object_prefix, &summary.shard_id);
-        let verify_destination = match store.publish_tempfile_immutable(&key, staging).await {
-            Ok(TempfilePublication::AtomicFilesystem) => false,
-            Ok(TempfilePublication::Streamed) | Err(StorageError::AlreadyExists { .. }) => true,
-            Err(source) => return Err(Error::Storage { source }),
-        };
-        if verify_destination {
-            verify_uploaded_shard(store, &key, &summary).await?;
-        }
+        publish_shard(store, &key, staging, &summary, options).await?;
         total_fingerprint.merge(&summary.content_fingerprint);
         total_bytes = total_bytes
             .checked_add(summary.byte_size)
@@ -293,7 +305,7 @@ async fn materialize_layout_inner<S: SourceReader>(
         .try_into()
         .expect("validated layout ID");
     let layout_object_key = manifest_object_key(&options.layout_prefix, &layout_id);
-    layout = publish_layout(store, &layout_object_key, layout).await?;
+    layout = publish_materialized_layout(store, &layout_object_key, layout, options).await?;
     Ok(Materialization {
         layout,
         layout_object_key,
@@ -467,6 +479,41 @@ pub(crate) fn write_record<W: Write>(
         .map_err(|source| Error::Format { source })
 }
 
+pub(crate) async fn publish_shard(
+    store: &Store,
+    key: &str,
+    staging: tempfile::NamedTempFile,
+    summary: &ShardSummary,
+    options: &MaterializeOptions,
+) -> Result<()> {
+    let cacheable = options.cloudflare_b2_publication
+        && options.encryption.is_some()
+        && options
+            .max_shard_bytes
+            .is_some_and(|max| summary.byte_size <= max);
+    let headers = cacheable.then_some(ImmutableObjectHeaders {
+        cache_control: "public, max-age=31536000, immutable",
+        content_type: "application/x-shardpack",
+    });
+    match store
+        .publish_tempfile_immutable_with_options(
+            key,
+            staging,
+            ImmutableWriteOptions {
+                headers,
+                versioned_content_addressed: options.cloudflare_b2_publication,
+            },
+        )
+        .await
+    {
+        Ok(TempfilePublication::AtomicFilesystem) => Ok(()),
+        Ok(TempfilePublication::Streamed) | Err(StorageError::AlreadyExists { .. }) => {
+            verify_uploaded_shard(store, key, summary).await
+        }
+        Err(source) => Err(Error::Storage { source }),
+    }
+}
+
 pub(crate) async fn verify_uploaded_shard(
     store: &Store,
     key: &str,
@@ -614,9 +661,43 @@ pub(crate) async fn publish_layout(
     key: &str,
     layout: proto::LayoutManifest,
 ) -> Result<proto::LayoutManifest> {
-    let manifest = layout.encode_to_vec();
-    let input = stream::once(async move { Ok(Bytes::from(manifest)) });
-    match store.write_immutable(key, Box::pin(input)).await {
+    publish_layout_with_options(store, key, layout, ImmutableWriteOptions::default()).await
+}
+
+pub(crate) async fn publish_materialized_layout(
+    store: &Store,
+    key: &str,
+    mut layout: proto::LayoutManifest,
+    options: &MaterializeOptions,
+) -> Result<proto::LayoutManifest> {
+    if options.cloudflare_b2_publication && store.operator().info().scheme() == "s3" {
+        // LayoutId does not include created_at. Normalize it so concurrent
+        // writers of the same layout publish identical bytes.
+        layout.created_at = None;
+    }
+    publish_layout_with_options(
+        store,
+        key,
+        layout,
+        ImmutableWriteOptions {
+            versioned_content_addressed: options.cloudflare_b2_publication,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn publish_layout_with_options(
+    store: &Store,
+    key: &str,
+    layout: proto::LayoutManifest,
+    options: ImmutableWriteOptions<'_>,
+) -> Result<proto::LayoutManifest> {
+    let bytes = Bytes::from(layout.encode_to_vec());
+    match store
+        .write_bytes_immutable_with_options(key, bytes, options)
+        .await
+    {
         Ok(()) => Ok(layout),
         Err(StorageError::AlreadyExists { .. }) => {
             let bytes = store
@@ -668,6 +749,20 @@ mod tests {
         fn next_record(&mut self) -> Result<Option<EncodedRecord>> {
             Ok(self.0.next())
         }
+    }
+
+    #[test]
+    fn cloudflare_b2_profile_leaves_headroom_for_framing() {
+        let options = MaterializeOptions::cloudflare_b2();
+        assert_eq!(options.target_shard_bytes, 402_653_184);
+        assert_eq!(options.max_shard_bytes, Some(503_316_480));
+        assert_eq!(options.target_block_bytes, 16_777_216);
+        assert!(options.cloudflare_b2_publication);
+        assert_eq!(
+            MaterializeOptions::default().target_shard_bytes,
+            1_073_741_824
+        );
+        assert_eq!(MaterializeOptions::default().max_shard_bytes, None);
     }
 
     #[tokio::test]

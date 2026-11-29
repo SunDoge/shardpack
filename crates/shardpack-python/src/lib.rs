@@ -275,7 +275,7 @@ impl PyDatasetWriter {
 #[pymethods]
 impl PyDatasetWriter {
     #[new]
-    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, target_shard_bytes=1_073_741_824, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, directory_encoding="auto", object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
+    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, cloudflare_b2=false, target_shard_bytes=None, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, directory_encoding="auto", object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         snapshot_id: &Bound<'_, PyBytes>,
@@ -283,7 +283,8 @@ impl PyDatasetWriter {
         config: Option<String>,
         config_path: Option<PathBuf>,
         store: Option<String>,
-        target_shard_bytes: u64,
+        cloudflare_b2: bool,
+        target_shard_bytes: Option<u64>,
         max_shard_bytes: Option<u64>,
         target_block_bytes: usize,
         block_codec: &str,
@@ -336,6 +337,16 @@ impl PyDatasetWriter {
                 ));
             }
         };
+        let profile = if cloudflare_b2 {
+            if target_shard_bytes.is_some() || max_shard_bytes.is_some() {
+                return Err(PyValueError::new_err(
+                    "cloudflare_b2 cannot be combined with explicit shard size limits",
+                ));
+            }
+            MaterializeOptions::cloudflare_b2()
+        } else {
+            MaterializeOptions::default()
+        };
         let encryption = parse_encryption(encryption_key_id, encryption_key, encryption_key_path)?
             .map(|(key_id, key)| MaterializeEncryption { key_id, key });
         std::fs::create_dir_all(&staging_dir).map_err(runtime_error)?;
@@ -348,8 +359,8 @@ impl PyDatasetWriter {
         let store = stores.get(&store_id).map_err(runtime_error)?.clone();
         let options = MaterializeOptions {
             store_id,
-            target_shard_bytes,
-            max_shard_bytes,
+            target_shard_bytes: target_shard_bytes.unwrap_or(profile.target_shard_bytes),
+            max_shard_bytes: max_shard_bytes.or(profile.max_shard_bytes),
             target_block_bytes,
             block_codec,
             zstd_level,
@@ -357,7 +368,7 @@ impl PyDatasetWriter {
             object_prefix: object_prefix.to_owned(),
             layout_prefix: layout_prefix.to_owned(),
             encryption,
-            ..Default::default()
+            ..profile
         };
         let (sender, receiver) = mpsc::sync_channel(queue_batches);
         let aborted = Arc::new(AtomicBool::new(false));

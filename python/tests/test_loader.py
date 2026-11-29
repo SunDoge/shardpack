@@ -392,6 +392,42 @@ def test_buffer_writer_materializes_numpy_batches(tmp_path: Path) -> None:
     }
 
 
+def test_cloudflare_b2_writer_profile_accepts_encrypted_batches(tmp_path: Path) -> None:
+    config = {
+        "version": 1,
+        "default_store": "local",
+        "stores": {"local": {"type": "filesystem", "root": tmp_path / "objects"}},
+    }
+    writer = shardpack.DatasetWriter(
+        bytes([0x65]) * 32,
+        tmp_path / "staging",
+        config=config,
+        cloudflare_b2=True,
+        encryption_key_id="test-key",
+        encryption_key=bytes([0x66]) * 32,
+    )
+    assert (
+        writer.write_batch(
+            b"ciphertext source",
+            np.array([0, 17], dtype=np.uint64),
+            np.zeros((1, 16), dtype=np.uint8),
+        )
+        == 1
+    )
+    layout = writer.finish()
+    dataset = shardpack.Dataset(layout, config=config)
+    records = list(dataset.records(encryption_key_id="test-key", encryption_key=bytes([0x66]) * 32))
+    assert [bytes(record.payload) for record in records] == [b"ciphertext source"]
+    with pytest.raises(ValueError, match="explicit shard size limits"):
+        shardpack.DatasetWriter(
+            bytes([0x65]) * 32,
+            tmp_path / "staging",
+            config=config,
+            cloudflare_b2=True,
+            target_shard_bytes=1024,
+        )
+
+
 def test_buffer_writer_round_trips_v2_compact_shards(tmp_path: Path) -> None:
     object_root = tmp_path / "objects"
     config = {

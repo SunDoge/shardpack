@@ -9,6 +9,7 @@ rust-version.workspace = true
 name = "shardpack"
 path = "src/main.rs"
 [dependencies]
+zeroize.workspace = true
 usage-rs.workspace = true
 hex.workspace = true
 prost-types.workspace = true

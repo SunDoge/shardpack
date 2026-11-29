@@ -60,8 +60,8 @@ should normally remain uncompressed unless their real payload sample clears the
 chosen threshold.
 
 Materialization and rebalance support an optional `--max-shard-bytes` hard
-ceiling for non-jumbo shard objects. For Cloudflare caching, use a 384 MiB
-`--target-shard-bytes` with a 480 MiB hard ceiling. A single oversized record is
+ceiling for non-jumbo shard objects. For Cloudflare caching, `rebalance --cloudflare-b2` selects a 384 MiB
+soft target and a 480 MiB hard ceiling. See the [Cloudflare/B2 profile](cloudflare-b2.md) for encryption and cache headers. A single oversized record is
 still emitted as a legal jumbo shard and may not be CDN-cacheable.
 
 `import` creates a durable, self-contained snapshot and layout around existing
