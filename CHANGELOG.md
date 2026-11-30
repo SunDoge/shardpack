@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.3] - 2026-11-30
+
+- feat: resume and stage remote shard downloads (e6bc9bc)
+- feat: add Cloudflare B2 shard publication profile (bef526a)
+- refactor: make binary format v2 the only supported container (f06fa9d)
+- bench: measure v2 on Japanese Wikipedia (c7d743a)
+- feat: implement compact directory binary format v2 (c9c9538)
+- docs: draft compact directory binary format v2 (a67c065)
+
 ## [0.1.2] - 2026-11-05
 
 - feat: bundle and export multi-file record schemas (3197ed1)
