@@ -141,7 +141,10 @@ fn spawn_prefetch(
                 .open(&store, &object_key, shard_id, expected_bytes)
                 .await
                 .map_err(IoError::other),
-            None => store.open_reader(&object_key).await.map_err(IoError::other),
+            None => store
+                .open_immutable_reader(&object_key, expected_bytes)
+                .await
+                .map_err(IoError::other),
         };
         let mut source = match source {
             Ok(source) => source,

@@ -338,11 +338,6 @@ impl PyDatasetWriter {
             }
         };
         let profile = if cloudflare_b2 {
-            if target_shard_bytes.is_some() || max_shard_bytes.is_some() {
-                return Err(PyValueError::new_err(
-                    "cloudflare_b2 cannot be combined with explicit shard size limits",
-                ));
-            }
             MaterializeOptions::cloudflare_b2()
         } else {
             MaterializeOptions::default()
@@ -822,13 +817,14 @@ impl PyDataset {
         &self.layout_key
     }
 
-    #[pyo3(signature = (*, cache_dir=None, cache_max_bytes=274_877_906_944, cache_mode="ciphertext", network_concurrency=2, network_prefetch_bytes=67_108_864, shuffle_max_records=0, shuffle_max_bytes=0, shuffle_seed=1, epoch=0, shard_seed=0, rank=0, world_size=1, worker=0, workers_per_rank=1, encryption_key_id=None, encryption_key=None, encryption_key_path=None, affinity=None))]
+    #[pyo3(signature = (*, cache_dir=None, cache_max_bytes=274_877_906_944, cache_mode="ciphertext", stage_downloads=false, network_concurrency=2, network_prefetch_bytes=67_108_864, shuffle_max_records=0, shuffle_max_bytes=0, shuffle_seed=1, epoch=0, shard_seed=0, rank=0, world_size=1, worker=0, workers_per_rank=1, encryption_key_id=None, encryption_key=None, encryption_key_path=None, affinity=None))]
     #[allow(clippy::too_many_arguments)]
     fn records(
         &self,
         cache_dir: Option<PathBuf>,
         cache_max_bytes: u64,
         cache_mode: &str,
+        stage_downloads: bool,
         network_concurrency: usize,
         network_prefetch_bytes: usize,
         shuffle_max_records: usize,
@@ -860,6 +856,9 @@ impl PyDataset {
                 ));
             }
         };
+        if stage_downloads && cache_dir.is_none() {
+            return Err(PyValueError::new_err("stage_downloads requires cache_dir"));
+        }
         if plaintext_cache && cache_dir.is_none() {
             return Err(PyValueError::new_err(
                 "cache_mode='plaintext' requires cache_dir",
@@ -903,7 +902,9 @@ impl PyDataset {
         .map_err(runtime_error)?
         .with_metrics(metrics.clone());
         if let Some(cache_dir) = cache_dir {
-            let mut cache = LocalCache::new(cache_dir).with_max_bytes(cache_max_bytes);
+            let mut cache = LocalCache::new(cache_dir)
+                .with_max_bytes(cache_max_bytes)
+                .with_staged_downloads(stage_downloads);
             if plaintext_cache {
                 cache = cache.with_plaintext(
                     encryption

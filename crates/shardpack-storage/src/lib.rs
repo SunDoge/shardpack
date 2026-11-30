@@ -289,7 +289,19 @@ impl Store {
         &self.operator
     }
 
+    fn is_remote_read(&self) -> bool {
+        matches!(self.operator.info().scheme(), "http" | "s3")
+    }
+
     pub async fn stream(&self, key: &str) -> Result<ByteStream> {
+        self.stream_range(key, ..).await
+    }
+
+    async fn stream_range(
+        &self,
+        key: &str,
+        range: impl Into<opendal::BytesRange>,
+    ) -> Result<ByteStream> {
         validate_key(key)?;
         let reader = self
             .operator
@@ -297,7 +309,7 @@ impl Store {
             .await
             .map_err(|source| map_backend("open reader", key, source))?;
         let stream = reader
-            .into_bytes_stream(..)
+            .into_bytes_stream(range)
             .await
             .map_err(|source| map_backend("start stream", key, source))?
             .map_err({
@@ -309,6 +321,71 @@ impl Store {
                 }
             });
         Ok(Box::pin(stream))
+    }
+
+    /// Stream a content-addressed object without replaying bytes already delivered.
+    ///
+    /// The caller must verify the final digest against the immutable object identity.
+    /// The initial request reads the full object so CDNs can populate their cache.
+    pub async fn stream_immutable(&self, key: &str, expected_bytes: u64) -> Result<ByteStream> {
+        if !self.is_remote_read() {
+            return self.stream(key).await;
+        }
+        validate_key(key)?;
+        let store = self.clone();
+        let key = key.to_owned();
+        const RETRIES: u32 = 3;
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut offset = 0;
+            let mut attempts = 0;
+            loop {
+                let opened = if offset == 0 {
+                    store.stream(&key).await
+                } else {
+                    store.stream_range(&key, offset..expected_bytes).await
+                };
+                let error = match opened {
+                    Ok(mut stream) => loop {
+                        match stream.try_next().await {
+                            Ok(Some(chunk)) => {
+                                let end = offset.saturating_add(chunk.len() as u64);
+                                if end > expected_bytes {
+                                    Err(shard_stream_error(&key, std::io::ErrorKind::InvalidData, "shard exceeded its expected length"))?;
+                                }
+                                offset = end;
+                                yield chunk;
+                            }
+                            Ok(None) if offset == expected_bytes => return,
+                            Ok(None) => break shard_stream_error(&key, std::io::ErrorKind::UnexpectedEof, "shard ended before its expected length"),
+                            Err(error) => break error,
+                        }
+                    },
+                    Err(error) => error,
+                };
+                if attempts >= RETRIES || !retryable_read_error(&error) {
+                    Err(error)?;
+                }
+                // An error after all bytes still requires verification. The
+                // caller's final digest authenticates the complete object.
+                if offset == expected_bytes && offset != 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << attempts)).await;
+                attempts += 1;
+            }
+        }))
+    }
+
+    pub async fn open_immutable_reader(
+        &self,
+        key: &str,
+        expected_bytes: u64,
+    ) -> Result<AsyncObjectReader> {
+        let stream = self
+            .stream_immutable(key, expected_bytes)
+            .await?
+            .map_err(std::io::Error::other);
+        Ok(Box::pin(StreamReader::new(stream)))
     }
 
     pub async fn open_reader(&self, key: &str) -> Result<AsyncObjectReader> {
@@ -695,6 +772,28 @@ fn validate_key(key: &str) -> Result<()> {
 fn validate_prefix(prefix: &str) -> Result<()> {
     let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
     validate_key(trimmed)
+}
+
+fn shard_stream_error(key: &str, kind: std::io::ErrorKind, message: &'static str) -> Error {
+    Error::StreamIo {
+        operation: "read immutable object",
+        key: key.to_owned(),
+        source: std::io::Error::new(kind, message),
+    }
+}
+
+fn retryable_read_error(error: &Error) -> bool {
+    match error {
+        Error::Backend { source, .. } => source.is_temporary(),
+        Error::StreamIo { source, .. } => !matches!(
+            source.kind(),
+            std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidInput
+        ),
+        _ => false,
+    }
 }
 
 fn map_backend(operation: &'static str, key: &str, source: opendal::Error) -> Error {

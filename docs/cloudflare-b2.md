@@ -59,8 +59,14 @@ shardpack --config shardpack.toml rebalance \
   --encryption-key-id training-v1 --encryption-key-path /secure/training-v1.key
 ```
 
-The profile supplies both shard size limits. For different limits, use the
-explicit sizing options. On S3 stores, the profile probes the content-addressed
+The profile supplies defaults for both shard size limits. For CDN training,
+start with a 56 MiB target and a 64 MiB ceiling, leaving room for framing.
+Pass `target_shard_bytes=58_720_256, max_shard_bytes=67_108_864` alongside
+`cloudflare_b2=True`, or add `--target-shard-bytes 58720256 --max-shard-bytes 67108864`
+to the rebalance command. A slow edge fill can time out even for an object well
+below the cache size limit.
+
+On S3 stores, the profile probes the content-addressed
 key before writing because B2 rejects conditional PUT and multipart completion.
 An existing shard or layout is validated and reused. Concurrent publishers of
 the same content can create duplicate B2 versions with identical bytes.
@@ -165,7 +171,11 @@ local NVMe cache -> Cloudflare edge -> B2 origin
 
 Cloudflare reduces origin transfer cost and can accelerate shared hot shards;
 node-local NVMe remains the predictable cache for repeated epochs. When the Rust
-dataloader configures `LocalCache` for plaintext derivation, the first epoch
-trains while downloading and authenticating ciphertext; later epochs read the
-derived plaintext shard only. This hot-path cache policy is intentionally not
-part of the simple Python validation reader.
+dataloader configures `LocalCache` for plaintext derivation, subsequent epochs
+can read the derived plaintext shard. Set `stage_downloads=True` on
+`ShardPackSource` (or `Dataset.records`) with a `cache_dir` to finish and verify
+each prefetched download before admitting its records. Rust callers can enable
+the same mode with `LocalCache::with_staged_downloads(true)`. Keep the default two
+active streams initially. If a CDN transfer breaks, remote immutable reads
+request only the remaining byte range and retain the shard's final digest
+verification.

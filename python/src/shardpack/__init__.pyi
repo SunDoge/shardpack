@@ -38,6 +38,7 @@ class Dataset:
         cache_dir: str | PathLike[str] | None = None,
         cache_max_bytes: int = 274_877_906_944,
         cache_mode: str = "ciphertext",
+        stage_downloads: bool = False,
         network_concurrency: int = 2,
         network_prefetch_bytes: int = 67_108_864,
         shuffle_max_records: int = 0,

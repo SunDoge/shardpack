@@ -445,11 +445,6 @@ async fn run(cli: Cli) -> Result<()> {
             encryption_key_path,
         } => {
             let profile = if cloudflare_b2 {
-                if target_shard_bytes.is_some() || max_shard_bytes.is_some() {
-                    return Err(Error::InvalidRebalanceOption {
-                        reason: "--cloudflare-b2 cannot be combined with explicit shard size limits",
-                    });
-                }
                 MaterializeOptions::cloudflare_b2()
             } else {
                 MaterializeOptions::default()
@@ -1094,6 +1089,10 @@ mod tests {
             "--staging-directory",
             "/tmp/staging",
             "--cloudflare-b2",
+            "--target-shard-bytes",
+            "58720256",
+            "--max-shard-bytes",
+            "67108864",
             "--encryption-key-id",
             "test-key",
             "--encryption-key-path",
@@ -1105,8 +1104,8 @@ mod tests {
             cli.command,
             Command::Rebalance {
                 cloudflare_b2: true,
-                target_shard_bytes: None,
-                max_shard_bytes: None,
+                target_shard_bytes: Some(58_720_256),
+                max_shard_bytes: Some(67_108_864),
                 encryption_key_id: Some(_),
                 encryption_key_path: Some(_),
                 ..

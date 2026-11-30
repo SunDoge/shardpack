@@ -418,14 +418,38 @@ def test_cloudflare_b2_writer_profile_accepts_encrypted_batches(tmp_path: Path) 
     dataset = shardpack.Dataset(layout, config=config)
     records = list(dataset.records(encryption_key_id="test-key", encryption_key=bytes([0x66]) * 32))
     assert [bytes(record.payload) for record in records] == [b"ciphertext source"]
-    with pytest.raises(ValueError, match="explicit shard size limits"):
-        shardpack.DatasetWriter(
-            bytes([0x65]) * 32,
-            tmp_path / "staging",
-            config=config,
-            cloudflare_b2=True,
-            target_shard_bytes=1024,
+    tuned_writer = shardpack.DatasetWriter(
+        bytes([0x65]) * 32,
+        tmp_path / "staging",
+        config=config,
+        cloudflare_b2=True,
+        target_shard_bytes=1024,
+        max_shard_bytes=2048,
+        encryption_key_id="test-key",
+        encryption_key=bytes([0x66]) * 32,
+    )
+    assert (
+        tuned_writer.write_batch(
+            b"tuned",
+            np.array([0, 5], dtype=np.uint64),
+            np.zeros((1, 16), dtype=np.uint8),
         )
+        == 1
+    )
+    tuned = shardpack.Dataset(tuned_writer.finish(), config=config)
+    for cache_mode in ("ciphertext", "plaintext"):
+        assert [
+            bytes(record.payload)
+            for record in tuned.records(
+                cache_dir=tmp_path / "cache",
+                cache_mode=cache_mode,
+                stage_downloads=True,
+                encryption_key_id="test-key",
+                encryption_key=bytes([0x66]) * 32,
+            )
+        ] == [b"tuned"]
+    with pytest.raises(ValueError, match="stage_downloads requires cache_dir"):
+        tuned.records(stage_downloads=True)
 
 
 def test_buffer_writer_round_trips_v2_compact_shards(tmp_path: Path) -> None:
