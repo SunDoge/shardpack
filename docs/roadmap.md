@@ -87,6 +87,9 @@
   untrusted mirrors without placing upload credentials on training nodes.
 - Done: encrypted cold reads can train while atomically constructing a verified
   plaintext NVMe cache; warm epochs avoid network and AEAD work.
+- Proposed: binary format v2 keeps payload codecs independent and adds an optional
+  structural compact directory for small-record layouts without directory Zstd;
+  see [the v2 compact-directory draft](binary-format-v2-compact-directory-draft.md).
 - Deferred: multi-process fragment-manifest materialization, built-in Lance input,
   framework-specific tensor decoders, and a production Python training loader.
 

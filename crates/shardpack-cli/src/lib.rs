@@ -5,8 +5,9 @@ use std::{
 
 use shardpack_catalog::Catalog;
 use shardpack_dataset::{
-    ImportOptions, MaterializeOptions, import_shardpack_coordinated_with_registry, load_layout,
-    load_snapshot, rebalance_layout_transaction_with_registry,
+    ImportOptions, MaterializeEncryption, MaterializeOptions,
+    import_shardpack_coordinated_with_registry, load_layout, load_snapshot,
+    rebalance_layout_transaction_with_registry,
 };
 use shardpack_format::{BLOCK_HEADER_SIZE, BlockCodec, RECORD_ENTRY_SIZE, SHARD_HEADER_SIZE};
 use shardpack_manifest::{LayoutId, SnapshotId, proto};
@@ -46,6 +47,8 @@ enum Error {
     InvalidAnalysisOption { reason: &'static str },
     #[snafu(display("refusing destructive GC without --yes"))]
     ConfirmationRequired,
+    #[snafu(display("invalid rebalance option: {reason}"))]
+    InvalidRebalanceOption { reason: &'static str },
     #[snafu(display("schema bundle error: {reason}"))]
     SchemaBundle { reason: String },
 }
@@ -183,8 +186,11 @@ enum Command {
         object_prefix: String,
         #[usage(long, default = "layouts")]
         layout_prefix: String,
-        #[usage(long, default = "1073741824")]
-        target_shard_bytes: u64,
+        /// Use the Cloudflare/B2 shard sizing and cache profile.
+        #[usage(long)]
+        cloudflare_b2: bool,
+        #[usage(long)]
+        target_shard_bytes: Option<u64>,
         /// Hard ceiling for non-jumbo shard objects.
         #[usage(long)]
         max_shard_bytes: Option<u64>,
@@ -194,6 +200,14 @@ enum Command {
         block_codec: Codec,
         #[usage(long, default = "3")]
         zstd_level: i32,
+        #[usage(long, value_enum, default = "auto")]
+        directory_encoding: DirectoryOption,
+        /// ID of the AES-256-GCM key used to read and write shards.
+        #[usage(long)]
+        encryption_key_id: Option<String>,
+        /// File containing the raw 32-byte encryption key.
+        #[usage(long)]
+        encryption_key_path: Option<PathBuf>,
     },
     /// Persistently protect a layout from GC.
     Pin {
@@ -232,6 +246,14 @@ enum Codec {
     #[default]
     None,
     Zstd,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum DirectoryOption {
+    #[default]
+    Fixed,
+    Compact,
+    Auto,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -393,6 +415,8 @@ async fn run(cli: Cli) -> Result<()> {
                         block_codec: codec_name_for(block_codec).into(),
                         shuffle_seed: None,
                         max_shard_bytes,
+                        container_format_version: Some(2),
+                        directory_encoding: Some("auto".into()),
                     },
                     builder_version: env!("CARGO_PKG_VERSION").into(),
                 },
@@ -410,25 +434,42 @@ async fn run(cli: Cli) -> Result<()> {
             staging_directory,
             object_prefix,
             layout_prefix,
+            cloudflare_b2,
             target_shard_bytes,
             max_shard_bytes,
             target_block_bytes,
             block_codec,
             zstd_level,
+            directory_encoding,
+            encryption_key_id,
+            encryption_key_path,
         } => {
+            let profile = if cloudflare_b2 {
+                MaterializeOptions::cloudflare_b2()
+            } else {
+                MaterializeOptions::default()
+            };
+            let encryption =
+                rebalance_encryption(encryption_key_id, encryption_key_path.as_deref()).await?;
             let source = load_layout(&store, &layout_key)
                 .await
                 .map_err(|source| Error::Dataset { source })?;
             let options = MaterializeOptions {
                 store_id: storage.selected_store_id.clone(),
-                target_shard_bytes,
-                max_shard_bytes,
+                target_shard_bytes: target_shard_bytes.unwrap_or(profile.target_shard_bytes),
+                max_shard_bytes: max_shard_bytes.or(profile.max_shard_bytes),
                 target_block_bytes,
                 block_codec: block_codec.into(),
                 zstd_level,
+                directory_encoding: match directory_encoding {
+                    DirectoryOption::Fixed => shardpack_format::DirectoryEncoding::Fixed,
+                    DirectoryOption::Compact => shardpack_format::DirectoryEncoding::Compact,
+                    DirectoryOption::Auto => shardpack_format::DirectoryEncoding::Auto,
+                },
                 object_prefix,
                 layout_prefix,
-                ..MaterializeOptions::default()
+                encryption,
+                ..profile
             };
             let result = rebalance_layout_transaction_with_registry(
                 &storage.registry,
@@ -902,6 +943,46 @@ fn print_gc_plan(plan: &shardpack_gc::GcPlan) {
     }
 }
 
+async fn rebalance_encryption(
+    key_id: Option<String>,
+    path: Option<&Path>,
+) -> Result<Option<MaterializeEncryption>> {
+    use tokio::io::AsyncReadExt;
+
+    let (key_id, path) = match (key_id, path) {
+        (None, None) => return Ok(None),
+        (Some(key_id), Some(path)) => (key_id, path),
+        _ => {
+            return Err(Error::InvalidRebalanceOption {
+                reason: "--encryption-key-id and --encryption-key-path must be used together",
+            });
+        }
+    };
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    async {
+        tokio::fs::File::open(path)
+            .await?
+            .take(33)
+            .read_to_end(&mut bytes)
+            .await
+    }
+    .await
+    .map_err(|source| Error::ReadFile {
+        path: path.to_owned(),
+        source,
+    })?;
+    let key: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::InvalidRebalanceOption {
+            reason: "encryption key file must contain exactly 32 bytes",
+        })?;
+    Ok(Some(MaterializeEncryption {
+        key_id,
+        key: shardpack_format::EncryptionKey::new(key),
+    }))
+}
+
 async fn read_optional(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
     match path {
         Some(path) => tokio::fs::read(path)
@@ -995,6 +1076,38 @@ mod tests {
             cli.command,
             Command::AnalyzeCompression {
                 sample_records: 500,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_cloudflare_profile_and_encryption_key_options() {
+        let argv = [
+            "rebalance",
+            "layouts/source.layout.pb",
+            "--staging-directory",
+            "/tmp/staging",
+            "--cloudflare-b2",
+            "--target-shard-bytes",
+            "58720256",
+            "--max-shard-bytes",
+            "67108864",
+            "--encryption-key-id",
+            "test-key",
+            "--encryption-key-path",
+            "/tmp/key.bin",
+        ]
+        .map(OsStr::new);
+        let cli = Cli::parse_from(&argv).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rebalance {
+                cloudflare_b2: true,
+                target_shard_bytes: Some(58_720_256),
+                max_shard_bytes: Some(67_108_864),
+                encryption_key_id: Some(_),
+                encryption_key_path: Some(_),
                 ..
             }
         ));

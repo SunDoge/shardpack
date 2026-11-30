@@ -1,13 +1,17 @@
 use std::{io::Write, path::Path};
 
 use bytes::Bytes;
-use futures_util::{TryStreamExt, stream};
+use futures_util::TryStreamExt;
 use prost::Message;
 use shardpack_format::{
-    BlockCodec, ContentFingerprint, EncryptionKey, ShardSummary, ShardWriter, WriterOptions,
+    BlockCodec, ContentFingerprint, DirectoryEncoding, EncryptionKey, ShardSummary, ShardWriter,
+    WriterOptions,
 };
 use shardpack_manifest::{layout_id, proto};
-use shardpack_storage::{Error as StorageError, Store, TempfilePublication};
+use shardpack_storage::{
+    Error as StorageError, ImmutableObjectHeaders, ImmutableWriteOptions, Store,
+    TempfilePublication,
+};
 
 use crate::shuffle::ShuffledSource;
 use crate::{EncodedRecord, Error, Result, SourceReader};
@@ -42,6 +46,8 @@ pub struct MaterializeOptions {
     pub target_block_bytes: usize,
     pub block_codec: BlockCodec,
     pub zstd_level: i32,
+    /// Directory policy for binary format v2.
+    pub directory_encoding: DirectoryEncoding,
     pub object_prefix: String,
     pub layout_prefix: String,
     pub builder_version: String,
@@ -50,6 +56,8 @@ pub struct MaterializeOptions {
     pub offline_shuffle: Option<OfflineShuffleOptions>,
     pub missing_data_policy: MissingDataPolicy,
     pub encryption: Option<MaterializeEncryption>,
+    /// Use B2-compatible content-addressed writes and cache eligible ciphertext.
+    pub cloudflare_b2_publication: bool,
 }
 
 impl Default for MaterializeOptions {
@@ -61,6 +69,7 @@ impl Default for MaterializeOptions {
             target_block_bytes: 16 * 1024 * 1024,
             block_codec: BlockCodec::None,
             zstd_level: 1,
+            directory_encoding: DirectoryEncoding::Auto,
             object_prefix: "shards".into(),
             layout_prefix: "layouts".into(),
             builder_version: env!("CARGO_PKG_VERSION").into(),
@@ -69,6 +78,20 @@ impl Default for MaterializeOptions {
             offline_shuffle: None,
             missing_data_policy: MissingDataPolicy::Fail,
             encryption: None,
+            cloudflare_b2_publication: false,
+        }
+    }
+}
+
+impl MaterializeOptions {
+    /// Size shards for complete-object caching through Cloudflare and B2.
+    #[must_use]
+    pub fn cloudflare_b2() -> Self {
+        Self {
+            target_shard_bytes: 384 * 1024 * 1024,
+            max_shard_bytes: Some(480 * 1024 * 1024),
+            cloudflare_b2_publication: true,
+            ..Self::default()
         }
     }
 }
@@ -162,14 +185,18 @@ async fn materialize_layout_inner<S: SourceReader>(
                 codec: options.block_codec,
                 zstd_level: options.zstd_level,
             };
-            let mut writer = if let Some(encryption) = &options.encryption {
-                ShardWriter::new_encrypted(
+            let mut writer = match &options.encryption {
+                Some(encryption) => ShardWriter::new_encrypted_with_directory(
                     staging.as_file_mut(),
                     writer_options,
+                    options.directory_encoding,
                     encryption.key.clone(),
-                )
-            } else {
-                ShardWriter::new(staging.as_file_mut(), writer_options)
+                ),
+                None => ShardWriter::new_with_directory(
+                    staging.as_file_mut(),
+                    writer_options,
+                    options.directory_encoding,
+                ),
             }
             .map_err(|source| Error::Format { source })?;
             let mut estimated_bytes = 0_u64;
@@ -211,14 +238,7 @@ async fn materialize_layout_inner<S: SourceReader>(
         };
 
         let key = shard_object_key(&options.object_prefix, &summary.shard_id);
-        let verify_destination = match store.publish_tempfile_immutable(&key, staging).await {
-            Ok(TempfilePublication::AtomicFilesystem) => false,
-            Ok(TempfilePublication::Streamed) | Err(StorageError::AlreadyExists { .. }) => true,
-            Err(source) => return Err(Error::Storage { source }),
-        };
-        if verify_destination {
-            verify_uploaded_shard(store, &key, &summary).await?;
-        }
+        publish_shard(store, &key, staging, &summary, options).await?;
         total_fingerprint.merge(&summary.content_fingerprint);
         total_bytes = total_bytes
             .checked_add(summary.byte_size)
@@ -247,6 +267,16 @@ async fn materialize_layout_inner<S: SourceReader>(
             .into(),
             shuffle_seed: options.offline_shuffle.map(|shuffle| shuffle.seed),
             max_shard_bytes: options.max_shard_bytes,
+            container_format_version: Some(2),
+            directory_encoding: Some({
+                let encoding = options.directory_encoding;
+                match encoding {
+                    DirectoryEncoding::Fixed => "fixed",
+                    DirectoryEncoding::Compact => "compact",
+                    DirectoryEncoding::Auto => "auto",
+                }
+                .to_owned()
+            }),
         }),
         portability: options.portability as i32,
         durability: options.durability as i32,
@@ -275,7 +305,7 @@ async fn materialize_layout_inner<S: SourceReader>(
         .try_into()
         .expect("validated layout ID");
     let layout_object_key = manifest_object_key(&options.layout_prefix, &layout_id);
-    layout = publish_layout(store, &layout_object_key, layout).await?;
+    layout = publish_materialized_layout(store, &layout_object_key, layout, options).await?;
     Ok(Materialization {
         layout,
         layout_object_key,
@@ -449,6 +479,41 @@ pub(crate) fn write_record<W: Write>(
         .map_err(|source| Error::Format { source })
 }
 
+pub(crate) async fn publish_shard(
+    store: &Store,
+    key: &str,
+    staging: tempfile::NamedTempFile,
+    summary: &ShardSummary,
+    options: &MaterializeOptions,
+) -> Result<()> {
+    let cacheable = options.cloudflare_b2_publication
+        && options.encryption.is_some()
+        && options
+            .max_shard_bytes
+            .is_some_and(|max| summary.byte_size <= max);
+    let headers = cacheable.then_some(ImmutableObjectHeaders {
+        cache_control: "public, max-age=31536000, immutable",
+        content_type: "application/x-shardpack",
+    });
+    match store
+        .publish_tempfile_immutable_with_options(
+            key,
+            staging,
+            ImmutableWriteOptions {
+                headers,
+                versioned_content_addressed: options.cloudflare_b2_publication,
+            },
+        )
+        .await
+    {
+        Ok(TempfilePublication::AtomicFilesystem) => Ok(()),
+        Ok(TempfilePublication::Streamed) | Err(StorageError::AlreadyExists { .. }) => {
+            verify_uploaded_shard(store, key, summary).await
+        }
+        Err(source) => Err(Error::Storage { source }),
+    }
+}
+
 pub(crate) async fn verify_uploaded_shard(
     store: &Store,
     key: &str,
@@ -596,9 +661,43 @@ pub(crate) async fn publish_layout(
     key: &str,
     layout: proto::LayoutManifest,
 ) -> Result<proto::LayoutManifest> {
-    let manifest = layout.encode_to_vec();
-    let input = stream::once(async move { Ok(Bytes::from(manifest)) });
-    match store.write_immutable(key, Box::pin(input)).await {
+    publish_layout_with_options(store, key, layout, ImmutableWriteOptions::default()).await
+}
+
+pub(crate) async fn publish_materialized_layout(
+    store: &Store,
+    key: &str,
+    mut layout: proto::LayoutManifest,
+    options: &MaterializeOptions,
+) -> Result<proto::LayoutManifest> {
+    if options.cloudflare_b2_publication && store.operator().info().scheme() == "s3" {
+        // LayoutId does not include created_at. Normalize it so concurrent
+        // writers of the same layout publish identical bytes.
+        layout.created_at = None;
+    }
+    publish_layout_with_options(
+        store,
+        key,
+        layout,
+        ImmutableWriteOptions {
+            versioned_content_addressed: options.cloudflare_b2_publication,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn publish_layout_with_options(
+    store: &Store,
+    key: &str,
+    layout: proto::LayoutManifest,
+    options: ImmutableWriteOptions<'_>,
+) -> Result<proto::LayoutManifest> {
+    let bytes = Bytes::from(layout.encode_to_vec());
+    match store
+        .write_bytes_immutable_with_options(key, bytes, options)
+        .await
+    {
         Ok(()) => Ok(layout),
         Err(StorageError::AlreadyExists { .. }) => {
             let bytes = store
@@ -642,6 +741,7 @@ mod tests {
     use crate::{EncodedRecord, Result, SourceReader};
     use bytes::Bytes;
     use prost::Message;
+    use shardpack_format::DirectoryEncoding;
     use shardpack_manifest::proto;
 
     struct Records(std::vec::IntoIter<EncodedRecord>);
@@ -649,6 +749,20 @@ mod tests {
         fn next_record(&mut self) -> Result<Option<EncodedRecord>> {
             Ok(self.0.next())
         }
+    }
+
+    #[test]
+    fn cloudflare_b2_profile_leaves_headroom_for_framing() {
+        let options = MaterializeOptions::cloudflare_b2();
+        assert_eq!(options.target_shard_bytes, 402_653_184);
+        assert_eq!(options.max_shard_bytes, Some(503_316_480));
+        assert_eq!(options.target_block_bytes, 16_777_216);
+        assert!(options.cloudflare_b2_publication);
+        assert_eq!(
+            MaterializeOptions::default().target_shard_bytes,
+            1_073_741_824
+        );
+        assert_eq!(MaterializeOptions::default().max_shard_bytes, None);
     }
 
     #[tokio::test]
@@ -788,6 +902,72 @@ mod tests {
             reader.next_record().await.unwrap().unwrap().payload,
             "private"
         );
+    }
+
+    #[tokio::test]
+    async fn materializes_compact_with_the_same_content_fingerprint_as_fixed() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let store = shardpack_storage::Store::filesystem(root.path()).unwrap();
+        let records = || {
+            (0..32_u128)
+                .map(|value| EncodedRecord {
+                    sample_id: (10_000 + value).to_le_bytes(),
+                    flags: u32::from(value % 7 == 0),
+                    payload: Bytes::from(vec![value as u8; 20 + value as usize]),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut fixed_source = Records(records().into_iter());
+        let fixed = materialize_layout(
+            &mut fixed_source,
+            [0x91; 32],
+            &store,
+            staging.path(),
+            &MaterializeOptions {
+                directory_encoding: DirectoryEncoding::Fixed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut v2_source = Records(records().into_iter());
+        let v2 = materialize_layout(
+            &mut v2_source,
+            [0x91; 32],
+            &store,
+            staging.path(),
+            &MaterializeOptions {
+                directory_encoding: DirectoryEncoding::Compact,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            v2.layout.content_fingerprint,
+            fixed.layout.content_fingerprint
+        );
+        assert_ne!(
+            v2.layout.shards[0].shard_id,
+            fixed.layout.shards[0].shard_id
+        );
+        let recipe = v2.layout.recipe.as_ref().unwrap();
+        assert_eq!(recipe.container_format_version, Some(2));
+        assert_eq!(recipe.directory_encoding.as_deref(), Some("compact"));
+
+        let object_key = &shardpack_manifest::object_location(&v2.layout.shards[0]).object_key;
+        let object = store.open_reader(object_key).await.unwrap();
+        let mut reader = shardpack_format::AsyncShardReader::new(object)
+            .await
+            .unwrap();
+        let mut count = 0;
+        while reader.next_record().await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 32);
     }
 
     #[tokio::test]

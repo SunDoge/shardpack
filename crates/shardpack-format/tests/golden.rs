@@ -1,15 +1,24 @@
 use std::io::Cursor;
 
-use shardpack_format::{BlockCodec, ShardReader, ShardWriter, WriterOptions};
+use shardpack_format::{BlockCodec, DirectoryEncoding, ShardReader, ShardWriter, WriterOptions};
 
-fn golden_shard() -> Vec<u8> {
-    let mut writer = ShardWriter::new(
+fn golden_bytes() -> Vec<u8> {
+    let compact = include_str!("data/v2_none_compact.hex")
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    hex::decode(compact).unwrap()
+}
+
+fn v2_compact_shard() -> Vec<u8> {
+    let mut writer = ShardWriter::new_with_directory(
         Vec::new(),
         WriterOptions {
             target_block_bytes: 1024,
             codec: BlockCodec::None,
             zstd_level: 3,
         },
+        DirectoryEncoding::Compact,
     )
     .unwrap();
     writer
@@ -21,18 +30,16 @@ fn golden_shard() -> Vec<u8> {
         .unwrap();
     writer
         .add_record(
-            [
-                255, 254, 253, 252, 251, 250, 249, 248, 247, 246, 245, 244, 243, 242, 241, 240,
-            ],
-            0xaabb_ccdd,
-            &[0, 1, 2, 3],
+            [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            0x1122_3344,
+            b"bravo",
         )
         .unwrap();
     writer.finish().unwrap().0
 }
 
-fn golden_bytes() -> Vec<u8> {
-    let compact = include_str!("data/v1_none.hex")
+fn v2_compact_bytes() -> Vec<u8> {
+    let compact = include_str!("data/v2_none_compact.hex")
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect::<String>();
@@ -40,8 +47,11 @@ fn golden_bytes() -> Vec<u8> {
 }
 
 #[test]
-fn v1_none_wire_bytes_are_stable() {
-    assert_eq!(hex::encode(golden_shard()), hex::encode(golden_bytes()));
+fn v2_none_compact_wire_bytes_are_stable() {
+    assert_eq!(
+        hex::encode(v2_compact_shard()),
+        hex::encode(v2_compact_bytes())
+    );
 }
 
 #[test]

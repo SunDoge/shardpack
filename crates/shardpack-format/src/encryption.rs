@@ -66,11 +66,12 @@ impl EncryptionKey {
         &self.0.cipher
     }
 
-    pub(crate) fn derive_for_shard(&self, salt: &[u8; 16]) -> Self {
+    pub(crate) fn derive_for_shard(&self, salt: &[u8; 16], format_version: u16) -> Self {
         let mut material = [0_u8; 48];
         material[..32].copy_from_slice(self.bytes());
         material[32..].copy_from_slice(salt);
-        let derived = blake3::derive_key("shardpack aes-256-gcm shard key v1", &material);
+        debug_assert_eq!(format_version, crate::FORMAT_VERSION);
+        let derived = blake3::derive_key("shardpack aes-256-gcm shard key v2", &material);
         material.zeroize();
         Self::new(derived)
     }

@@ -23,7 +23,7 @@ use shardpack_dataset::{
     MaterializeEncryption, MaterializeOptions, Result as DatasetResult, SourceReader,
     materialize_layout,
 };
-use shardpack_format::BlockCodec;
+use shardpack_format::{BlockCodec, DirectoryEncoding};
 use shardpack_manifest::proto;
 use shardpack_runtime::{
     DatasetReader, DistributedContext, EncodedRecord, NetworkPrefetch, RuntimeMetrics,
@@ -275,7 +275,7 @@ impl PyDatasetWriter {
 #[pymethods]
 impl PyDatasetWriter {
     #[new]
-    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, target_shard_bytes=1_073_741_824, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
+    #[pyo3(signature = (snapshot_id, staging_dir, *, config=None, config_path=None, store=None, cloudflare_b2=false, target_shard_bytes=None, max_shard_bytes=None, target_block_bytes=16_777_216, block_codec="none", zstd_level=1, directory_encoding="auto", object_prefix="shards", layout_prefix="layouts", queue_batches=2, max_batch_records=DEFAULT_WRITER_MAX_BATCH_RECORDS, max_batch_bytes=DEFAULT_WRITER_MAX_BATCH_BYTES, encryption_key_id=None, encryption_key=None, encryption_key_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         snapshot_id: &Bound<'_, PyBytes>,
@@ -283,11 +283,13 @@ impl PyDatasetWriter {
         config: Option<String>,
         config_path: Option<PathBuf>,
         store: Option<String>,
-        target_shard_bytes: u64,
+        cloudflare_b2: bool,
+        target_shard_bytes: Option<u64>,
         max_shard_bytes: Option<u64>,
         target_block_bytes: usize,
         block_codec: &str,
         zstd_level: i32,
+        directory_encoding: &str,
         object_prefix: &str,
         layout_prefix: &str,
         queue_batches: usize,
@@ -325,6 +327,21 @@ impl PyDatasetWriter {
                 ));
             }
         };
+        let directory_encoding = match directory_encoding {
+            "fixed" => DirectoryEncoding::Fixed,
+            "compact" => DirectoryEncoding::Compact,
+            "auto" => DirectoryEncoding::Auto,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "directory_encoding must be 'fixed', 'compact', or 'auto'",
+                ));
+            }
+        };
+        let profile = if cloudflare_b2 {
+            MaterializeOptions::cloudflare_b2()
+        } else {
+            MaterializeOptions::default()
+        };
         let encryption = parse_encryption(encryption_key_id, encryption_key, encryption_key_path)?
             .map(|(key_id, key)| MaterializeEncryption { key_id, key });
         std::fs::create_dir_all(&staging_dir).map_err(runtime_error)?;
@@ -337,15 +354,16 @@ impl PyDatasetWriter {
         let store = stores.get(&store_id).map_err(runtime_error)?.clone();
         let options = MaterializeOptions {
             store_id,
-            target_shard_bytes,
-            max_shard_bytes,
+            target_shard_bytes: target_shard_bytes.unwrap_or(profile.target_shard_bytes),
+            max_shard_bytes: max_shard_bytes.or(profile.max_shard_bytes),
             target_block_bytes,
             block_codec,
             zstd_level,
+            directory_encoding,
             object_prefix: object_prefix.to_owned(),
             layout_prefix: layout_prefix.to_owned(),
             encryption,
-            ..Default::default()
+            ..profile
         };
         let (sender, receiver) = mpsc::sync_channel(queue_batches);
         let aborted = Arc::new(AtomicBool::new(false));
@@ -799,13 +817,14 @@ impl PyDataset {
         &self.layout_key
     }
 
-    #[pyo3(signature = (*, cache_dir=None, cache_max_bytes=274_877_906_944, cache_mode="ciphertext", network_concurrency=2, network_prefetch_bytes=67_108_864, shuffle_max_records=0, shuffle_max_bytes=0, shuffle_seed=1, epoch=0, shard_seed=0, rank=0, world_size=1, worker=0, workers_per_rank=1, encryption_key_id=None, encryption_key=None, encryption_key_path=None, affinity=None))]
+    #[pyo3(signature = (*, cache_dir=None, cache_max_bytes=274_877_906_944, cache_mode="ciphertext", stage_downloads=false, network_concurrency=2, network_prefetch_bytes=67_108_864, shuffle_max_records=0, shuffle_max_bytes=0, shuffle_seed=1, epoch=0, shard_seed=0, rank=0, world_size=1, worker=0, workers_per_rank=1, encryption_key_id=None, encryption_key=None, encryption_key_path=None, affinity=None))]
     #[allow(clippy::too_many_arguments)]
     fn records(
         &self,
         cache_dir: Option<PathBuf>,
         cache_max_bytes: u64,
         cache_mode: &str,
+        stage_downloads: bool,
         network_concurrency: usize,
         network_prefetch_bytes: usize,
         shuffle_max_records: usize,
@@ -837,6 +856,9 @@ impl PyDataset {
                 ));
             }
         };
+        if stage_downloads && cache_dir.is_none() {
+            return Err(PyValueError::new_err("stage_downloads requires cache_dir"));
+        }
         if plaintext_cache && cache_dir.is_none() {
             return Err(PyValueError::new_err(
                 "cache_mode='plaintext' requires cache_dir",
@@ -880,7 +902,9 @@ impl PyDataset {
         .map_err(runtime_error)?
         .with_metrics(metrics.clone());
         if let Some(cache_dir) = cache_dir {
-            let mut cache = LocalCache::new(cache_dir).with_max_bytes(cache_max_bytes);
+            let mut cache = LocalCache::new(cache_dir)
+                .with_max_bytes(cache_max_bytes)
+                .with_staged_downloads(stage_downloads);
             if plaintext_cache {
                 cache = cache.with_plaintext(
                     encryption

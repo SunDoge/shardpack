@@ -29,6 +29,21 @@ pub enum TempfilePublication {
     Streamed,
 }
 
+/// HTTP representation metadata for a newly published immutable object.
+#[derive(Clone, Copy, Debug)]
+pub struct ImmutableObjectHeaders<'a> {
+    pub cache_control: &'a str,
+    pub content_type: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImmutableWriteOptions<'a> {
+    pub headers: Option<ImmutableObjectHeaders<'a>>,
+    /// Allow S3 to store duplicate versions of the same content-addressed bytes.
+    /// Only use for keys derived from the exact bytes being published.
+    pub versioned_content_addressed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectInfo {
     pub key: String,
@@ -274,7 +289,19 @@ impl Store {
         &self.operator
     }
 
+    fn is_remote_read(&self) -> bool {
+        matches!(self.operator.info().scheme(), "http" | "s3")
+    }
+
     pub async fn stream(&self, key: &str) -> Result<ByteStream> {
+        self.stream_range(key, ..).await
+    }
+
+    async fn stream_range(
+        &self,
+        key: &str,
+        range: impl Into<opendal::BytesRange>,
+    ) -> Result<ByteStream> {
         validate_key(key)?;
         let reader = self
             .operator
@@ -282,7 +309,7 @@ impl Store {
             .await
             .map_err(|source| map_backend("open reader", key, source))?;
         let stream = reader
-            .into_bytes_stream(..)
+            .into_bytes_stream(range)
             .await
             .map_err(|source| map_backend("start stream", key, source))?
             .map_err({
@@ -294,6 +321,71 @@ impl Store {
                 }
             });
         Ok(Box::pin(stream))
+    }
+
+    /// Stream a content-addressed object without replaying bytes already delivered.
+    ///
+    /// The caller must verify the final digest against the immutable object identity.
+    /// The initial request reads the full object so CDNs can populate their cache.
+    pub async fn stream_immutable(&self, key: &str, expected_bytes: u64) -> Result<ByteStream> {
+        if !self.is_remote_read() {
+            return self.stream(key).await;
+        }
+        validate_key(key)?;
+        let store = self.clone();
+        let key = key.to_owned();
+        const RETRIES: u32 = 3;
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut offset = 0;
+            let mut attempts = 0;
+            loop {
+                let opened = if offset == 0 {
+                    store.stream(&key).await
+                } else {
+                    store.stream_range(&key, offset..expected_bytes).await
+                };
+                let error = match opened {
+                    Ok(mut stream) => loop {
+                        match stream.try_next().await {
+                            Ok(Some(chunk)) => {
+                                let end = offset.saturating_add(chunk.len() as u64);
+                                if end > expected_bytes {
+                                    Err(shard_stream_error(&key, std::io::ErrorKind::InvalidData, "shard exceeded its expected length"))?;
+                                }
+                                offset = end;
+                                yield chunk;
+                            }
+                            Ok(None) if offset == expected_bytes => return,
+                            Ok(None) => break shard_stream_error(&key, std::io::ErrorKind::UnexpectedEof, "shard ended before its expected length"),
+                            Err(error) => break error,
+                        }
+                    },
+                    Err(error) => error,
+                };
+                if attempts >= RETRIES || !retryable_read_error(&error) {
+                    Err(error)?;
+                }
+                // An error after all bytes still requires verification. The
+                // caller's final digest authenticates the complete object.
+                if offset == expected_bytes && offset != 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << attempts)).await;
+                attempts += 1;
+            }
+        }))
+    }
+
+    pub async fn open_immutable_reader(
+        &self,
+        key: &str,
+        expected_bytes: u64,
+    ) -> Result<AsyncObjectReader> {
+        let stream = self
+            .stream_immutable(key, expected_bytes)
+            .await?
+            .map_err(std::io::Error::other);
+        Ok(Box::pin(StreamReader::new(stream)))
     }
 
     pub async fn open_reader(&self, key: &str) -> Result<AsyncObjectReader> {
@@ -407,14 +499,46 @@ impl Store {
         Ok(objects)
     }
 
-    pub async fn write_immutable(&self, key: &str, mut input: ByteStream) -> Result<()> {
+    pub async fn write_immutable(&self, key: &str, input: ByteStream) -> Result<()> {
+        self.write_immutable_with_options(key, input, ImmutableWriteOptions::default())
+            .await
+    }
+
+    async fn write_immutable_with_options(
+        &self,
+        key: &str,
+        mut input: ByteStream,
+        options: ImmutableWriteOptions<'_>,
+    ) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly {
                 scheme: self.operator.info().scheme().to_string(),
             });
         }
         validate_key(key)?;
-        let mut writer = self.operator.writer_with(key).if_not_exists(true);
+        let info = self.operator.info();
+        let versioned = options.versioned_content_addressed && info.scheme() == "s3";
+        if versioned
+            && self
+                .operator
+                .exists(key)
+                .await
+                .map_err(|source| map_backend("check object", key, source))?
+        {
+            return Err(Error::AlreadyExists {
+                key: key.to_owned(),
+            });
+        }
+        let mut writer = self.operator.writer_with(key).if_not_exists(!versioned);
+        if let Some(headers) = options.headers {
+            let capabilities = info.capability();
+            if capabilities.write_with_cache_control {
+                writer = writer.cache_control(headers.cache_control);
+            }
+            if capabilities.write_with_content_type {
+                writer = writer.content_type(headers.content_type);
+            }
+        }
         if let Some(chunk_bytes) = self.write_chunk_bytes {
             writer = writer.chunk(chunk_bytes).concurrent(self.write_concurrency);
         }
@@ -433,14 +557,35 @@ impl Store {
     }
 
     pub async fn write_bytes_immutable(&self, key: &str, bytes: Bytes) -> Result<()> {
-        self.write_immutable(
+        self.write_bytes_immutable_with_options(key, bytes, ImmutableWriteOptions::default())
+            .await
+    }
+
+    pub async fn write_bytes_immutable_with_options(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        options: ImmutableWriteOptions<'_>,
+    ) -> Result<()> {
+        self.write_immutable_with_options(
             key,
             Box::pin(futures_util::stream::once(async move { Ok(bytes) })),
+            options,
         )
         .await
     }
 
     pub async fn write_file_immutable(&self, key: &str, path: &Path) -> Result<()> {
+        self.write_file_immutable_with_options(key, path, ImmutableWriteOptions::default())
+            .await
+    }
+
+    async fn write_file_immutable_with_options(
+        &self,
+        key: &str,
+        path: &Path,
+        options: ImmutableWriteOptions<'_>,
+    ) -> Result<()> {
         validate_key(key)?;
         let file = tokio::fs::File::open(path)
             .await
@@ -457,7 +602,8 @@ impl Store {
                 source,
             }
         });
-        self.write_immutable(key, Box::pin(stream)).await
+        self.write_immutable_with_options(key, Box::pin(stream), options)
+            .await
     }
 
     /// Publishes a completed staging file without copying when the filesystem
@@ -468,6 +614,16 @@ impl Store {
         key: &str,
         staging: tempfile::NamedTempFile,
     ) -> Result<TempfilePublication> {
+        self.publish_tempfile_immutable_with_options(key, staging, ImmutableWriteOptions::default())
+            .await
+    }
+
+    pub async fn publish_tempfile_immutable_with_options(
+        &self,
+        key: &str,
+        staging: tempfile::NamedTempFile,
+        options: ImmutableWriteOptions<'_>,
+    ) -> Result<TempfilePublication> {
         if self.read_only {
             return Err(Error::ReadOnly {
                 scheme: self.operator.info().scheme().to_string(),
@@ -475,7 +631,8 @@ impl Store {
         }
         validate_key(key)?;
         let Some(root) = &self.filesystem_root else {
-            self.write_file_immutable(key, staging.path()).await?;
+            self.write_file_immutable_with_options(key, staging.path(), options)
+                .await?;
             return Ok(TempfilePublication::Streamed);
         };
         let target = root.join(key);
@@ -498,7 +655,8 @@ impl Store {
                 })
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::CrossesDevices => {
-                self.write_file_immutable(key, error.file.path()).await?;
+                self.write_file_immutable_with_options(key, error.file.path(), options)
+                    .await?;
                 Ok(TempfilePublication::Streamed)
             }
             Err(error) => Err(Error::StreamIo {
@@ -616,6 +774,28 @@ fn validate_prefix(prefix: &str) -> Result<()> {
     validate_key(trimmed)
 }
 
+fn shard_stream_error(key: &str, kind: std::io::ErrorKind, message: &'static str) -> Error {
+    Error::StreamIo {
+        operation: "read immutable object",
+        key: key.to_owned(),
+        source: std::io::Error::new(kind, message),
+    }
+}
+
+fn retryable_read_error(error: &Error) -> bool {
+    match error {
+        Error::Backend { source, .. } => source.is_temporary(),
+        Error::StreamIo { source, .. } => !matches!(
+            source.kind(),
+            std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidInput
+        ),
+        _ => false,
+    }
+}
+
 fn map_backend(operation: &'static str, key: &str, source: opendal::Error) -> Error {
     if source.kind() == ErrorKind::NotFound {
         Error::NotFound {
@@ -662,7 +842,9 @@ fn map_stream_write_error(operation: &'static str, key: &str, source: std::io::E
 
 #[cfg(test)]
 mod tests {
+    use crate::{ImmutableObjectHeaders, ImmutableWriteOptions};
     use std::io::{Read, Write};
+    use tokio::io::AsyncReadExt;
 
     use crate::{Error, S3Options, Store, StoreRegistry, TempfilePublication};
     use bytes::Bytes;
@@ -722,6 +904,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publishes_cache_headers_on_s3_without_disabling_immutable_writes() {
+        use std::io::{BufRead, BufReader};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.starts_with("put /test-bucket/shards/a.spk http/1.1"));
+            assert!(headers.contains("\r\nif-none-match: *\r\n"));
+            assert!(headers.contains("\r\ncache-control: public, max-age=31536000, immutable\r\n"));
+            assert!(headers.contains("\r\ncontent-type: application/x-shardpack\r\n"));
+            let mut body = [0; 6];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"cipher");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let store = Store::s3(&S3Options {
+            bucket: "test-bucket".into(),
+            endpoint: Some(format!("http://{address}")),
+            region: Some("us-west-004".into()),
+            access_key_id: Some("test-key-id".into()),
+            secret_access_key: Some("test-secret-key".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut staging = tempfile::NamedTempFile::new().unwrap();
+        staging.write_all(b"cipher").unwrap();
+        assert_eq!(
+            store
+                .publish_tempfile_immutable_with_options(
+                    "shards/a.spk",
+                    staging,
+                    ImmutableWriteOptions {
+                        headers: Some(ImmutableObjectHeaders {
+                            cache_control: "public, max-age=31536000, immutable",
+                            content_type: "application/x-shardpack",
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            TempfilePublication::Streamed,
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn versioned_s3_publication_uploads_only_absent_content_addressed_keys() {
+        use std::io::{BufRead, BufReader};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (method, status) in [
+                ("head", "404 Not Found"),
+                ("put", "200 OK"),
+                ("head", "200 OK"),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert!(
+                    headers.starts_with(&format!("{method} /test-bucket/shards/a.spk http/1.1"))
+                );
+                assert!(!headers.contains("\r\nif-none-match:"));
+                if method == "put" {
+                    let mut bytes = [0; 6];
+                    reader.read_exact(&mut bytes).unwrap();
+                    assert_eq!(&bytes, b"cipher");
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let store = Store::s3(&S3Options {
+            bucket: "test-bucket".into(),
+            endpoint: Some(format!("http://{address}")),
+            region: Some("us-west-004".into()),
+            access_key_id: Some("test-key-id".into()),
+            secret_access_key: Some("test-secret-key".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let options = ImmutableWriteOptions {
+            versioned_content_addressed: true,
+            ..Default::default()
+        };
+        let bytes = Bytes::from_static(b"cipher");
+        store
+            .write_bytes_immutable_with_options("shards/a.spk", bytes.clone(), options)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .write_bytes_immutable_with_options("shards/a.spk", bytes, options)
+                .await,
+            Err(Error::AlreadyExists { .. })
+        ));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn public_http_store_reads_without_mutation_capabilities() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -731,6 +1050,7 @@ mod tests {
             let read = socket.read(&mut request).unwrap();
             let request = std::str::from_utf8(&request[..read]).unwrap();
             assert!(request.starts_with("GET /dataset/shards/a.spk HTTP/1.1"));
+            assert!(!request.to_ascii_lowercase().contains("\r\nrange:"));
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\npublic",
@@ -738,7 +1058,10 @@ mod tests {
                 .unwrap();
         });
         let store = Store::http(&format!("http://{address}/dataset")).unwrap();
-        assert_eq!(store.read_all("shards/a.spk").await.unwrap(), "public");
+        let mut reader = store.open_reader("shards/a.spk").await.unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"public");
         assert!(matches!(
             store
                 .write_bytes_immutable("shards/a.spk", Bytes::from_static(b"no"))

@@ -71,6 +71,7 @@ class ShardPackSource:
         cache_dir: str | PathLike[str] | None = None,
         cache_max_bytes: int = 256 * 1024**3,
         cache_mode: str = "ciphertext",
+        stage_downloads: bool = False,
         network_concurrency: int = 2,
         network_prefetch_bytes: int = 64 * 1024**2,
         shuffle_max_records: int = 0,
@@ -104,6 +105,9 @@ class ShardPackSource:
         self.world_size = world_size
         self.cache_dir = None if cache_dir is None else os.fspath(cache_dir)
         self.cache_max_bytes = cache_max_bytes
+        if stage_downloads and cache_dir is None:
+            raise ValueError("stage_downloads requires cache_dir")
+        self.stage_downloads = stage_downloads
         self.cache_mode = cache_mode
         self.network_concurrency = network_concurrency
         self.network_prefetch_bytes = network_prefetch_bytes
@@ -216,6 +220,7 @@ class ShardPackSource:
             cache_dir=self.cache_dir,
             cache_max_bytes=self.cache_max_bytes,
             cache_mode=self.cache_mode,
+            stage_downloads=self.stage_downloads,
             network_concurrency=self.network_concurrency,
             network_prefetch_bytes=self.network_prefetch_bytes,
             shuffle_max_records=self.shuffle_max_records,

@@ -6,7 +6,7 @@ use crate::{
     SHARD_HEADER_SIZE, ShardHeader, checksum::crc32c, encryption,
 };
 
-/// Rewrites an encrypted shard header into the canonical plaintext v1 header.
+/// Rewrites an encrypted shard header into the canonical plaintext v2 header.
 pub fn plaintext_shard_header(raw: &[u8; SHARD_HEADER_SIZE]) -> Result<[u8; SHARD_HEADER_SIZE]> {
     let mut header = ShardHeader::decode(raw)?;
     if header.flags != 1 {
@@ -37,7 +37,7 @@ pub fn plaintext_block(
     if crc32c(&stored_body) != header.payload_crc32c {
         return Err(Error::PayloadChecksumMismatch);
     }
-    let key = master_key.derive_for_shard(&header.key_salt);
+    let key = master_key.derive_for_shard(&header.key_salt, header.version);
     encryption::decrypt(
         &key,
         &encryption::block_nonce(header.nonce_counter),

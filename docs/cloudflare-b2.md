@@ -9,9 +9,9 @@ copies.
 ## Object-size constraint
 
 Cloudflare Workers can stream responses larger than their 128 MiB isolate memory
-limit, and Cloudflare does not impose a Worker response-body size limit. The CDN
-and Workers Cache API nevertheless limit an individual cacheable object to 512 MB
-on Free, Pro, and Business plans; Enterprise permits larger objects. Cloudflare
+limit, and Cloudflare does not impose a Worker response-body size limit. The
+Workers Cache API limits an individual cacheable object to 512 MB. The standard
+CDN cache has a separate Enterprise limit. Cloudflare
 also evaluates a Range request against the complete object's size, so requesting
 a small range from a 1 GiB shard does not make that shard cacheable.
 
@@ -30,11 +30,50 @@ max_shard_bytes = 503316480    # 480 MiB hard ceiling
 target_block_bytes = 16777216  # 16 MiB
 ```
 
-The gap between 480 MiB and Cloudflare's advertised limit leaves room for unit
-interpretation and future framing overhead. The materializer must close the
-current shard before the next ordinary record would cross the hard ceiling. A
-single record larger than the ceiling remains legal as a jumbo shard, but that
-object is explicitly not CDN-cache-compatible.
+The 384 MiB soft target leaves space for the container directory, block framing,
+and encryption overhead. The writer splits on the estimated size and checks the
+actual object size after sealing. A non-jumbo shard above 480 MiB is rejected
+before upload. A single oversized record remains legal as a jumbo shard and is
+outside the CDN cache profile.
+
+Enable the profile on new Python publications:
+
+```python
+writer = DatasetWriter(
+    snapshot_id,
+    "./staging",
+    config_path="shardpack.toml",
+    cloudflare_b2=True,
+    encryption_key_id="training-v1",
+    encryption_key_path="/secure/training-v1.key",
+)
+```
+
+Rust callers can start with `MaterializeOptions::cloudflare_b2()`. To repack an
+existing encrypted layout, use the source layout's key ID and raw 32-byte key
+file:
+
+```sh
+shardpack --config shardpack.toml rebalance \
+  layouts/<layout-id>.layout.pb --staging-directory ./staging --cloudflare-b2 \
+  --encryption-key-id training-v1 --encryption-key-path /secure/training-v1.key
+```
+
+The profile supplies defaults for both shard size limits. For CDN training,
+start with a 56 MiB target and a 64 MiB ceiling, leaving room for framing.
+Pass `target_shard_bytes=58_720_256, max_shard_bytes=67_108_864` alongside
+`cloudflare_b2=True`, or add `--target-shard-bytes 58720256 --max-shard-bytes 67108864`
+to the rebalance command. A slow edge fill can time out even for an object well
+below the cache size limit.
+
+On S3 stores, the profile probes the content-addressed
+key before writing because B2 rejects conditional PUT and multipart completion.
+An existing shard or layout is validated and reused. Concurrent publishers of
+the same content can create duplicate B2 versions with identical bytes.
+
+Catalog state still requires atomic conditional writes. For CLI rebalance with
+B2 as the data store, configure `[catalog]` to use a separate store with atomic
+conditional-write support.
 
 The generic S3 profile may retain its approximately 1 GiB soft target. A
 Cloudflare/B2 layout is another physical materialization of the same snapshot;
@@ -71,12 +110,17 @@ excessive Worker and B2 operations. This is a fallback, not the default hot path
 
 ## Identity, headers, and trust boundary
 
-Shard paths must be content-addressed by `ShardId`. A successful immutable shard
-response should provide equivalent semantics to:
+Shard paths are content-addressed by `ShardId`. The profile sets
+`Cache-Control: public, max-age=31536000, immutable` and
+`Content-Type: application/x-shardpack` when uploading a new encrypted shard
+within the profile ceiling to S3. Existing objects keep their original metadata.
+Plaintext and oversized jumbo shards do not acquire the cache policy from this
+profile. The Worker can cap the edge TTL independently. A successful immutable
+shard response should provide equivalent semantics to:
 
 ```http
 Cache-Control: public, max-age=31536000, immutable
-ETag: "<ShardId>"
+ETag: "<origin object validator>"
 Content-Type: application/x-shardpack
 Accept-Ranges: bytes
 Content-Length: <exact shard byte size>
@@ -127,7 +171,11 @@ local NVMe cache -> Cloudflare edge -> B2 origin
 
 Cloudflare reduces origin transfer cost and can accelerate shared hot shards;
 node-local NVMe remains the predictable cache for repeated epochs. When the Rust
-dataloader configures `LocalCache` for plaintext derivation, the first epoch
-trains while downloading and authenticating ciphertext; later epochs read the
-derived plaintext shard only. This hot-path cache policy is intentionally not
-part of the simple Python validation reader.
+dataloader configures `LocalCache` for plaintext derivation, subsequent epochs
+can read the derived plaintext shard. Set `stage_downloads=True` on
+`ShardPackSource` (or `Dataset.records`) with a `cache_dir` to finish and verify
+each prefetched download before admitting its records. Rust callers can enable
+the same mode with `LocalCache::with_staged_downloads(true)`. Keep the default two
+active streams initially. If a CDN transfer breaks, remote immutable reads
+request only the remaining byte range and retain the shard's final digest
+verification.

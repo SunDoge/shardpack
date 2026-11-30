@@ -6,15 +6,15 @@ use shardpack_format::{
     AsyncShardReader, Blake3Reader, BlockCodec, ContentFingerprint, ShardWriter, WriterOptions,
 };
 use shardpack_manifest::{layout_id, proto};
-use shardpack_storage::{AsyncObjectReader, Error as StorageError, Store, StoreRegistry};
+use shardpack_storage::{AsyncObjectReader, Store, StoreRegistry};
 
 use crate::shuffle::AsyncShuffledSource;
 use crate::{
     EncodedRecord, Error, Materialization, MaterializeOptions, MissingDataPolicy, Result,
     materialize::{
         completion_fields, estimated_record_bytes, manifest_object_key, now_timestamp,
-        proto_fingerprint, publish_layout, shard_meta, shard_object_key, validate_options,
-        verify_uploaded_shard, write_record,
+        proto_fingerprint, publish_materialized_layout, publish_shard, shard_meta,
+        shard_object_key, validate_options, write_record,
     },
     validate_rebalance,
 };
@@ -362,14 +362,18 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
                 codec: options.block_codec,
                 zstd_level: options.zstd_level,
             };
-            let mut writer = if let Some(encryption) = &options.encryption {
-                ShardWriter::new_encrypted(
+            let mut writer = match &options.encryption {
+                Some(encryption) => ShardWriter::new_encrypted_with_directory(
                     staging.as_file_mut(),
                     writer_options,
+                    options.directory_encoding,
                     encryption.key.clone(),
-                )
-            } else {
-                ShardWriter::new(staging.as_file_mut(), writer_options)
+                ),
+                None => ShardWriter::new_with_directory(
+                    staging.as_file_mut(),
+                    writer_options,
+                    options.directory_encoding,
+                ),
             }
             .map_err(|source| Error::Format { source })?;
             let mut estimated_bytes = 0_u64;
@@ -410,15 +414,7 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
             summary
         };
         let key = shard_object_key(&options.object_prefix, &summary.shard_id);
-        let verify_destination = match store.publish_tempfile_immutable(&key, staging).await {
-            Ok(shardpack_storage::TempfilePublication::AtomicFilesystem) => false,
-            Ok(shardpack_storage::TempfilePublication::Streamed)
-            | Err(StorageError::AlreadyExists { .. }) => true,
-            Err(source) => return Err(Error::Storage { source }),
-        };
-        if verify_destination {
-            verify_uploaded_shard(store, &key, &summary).await?;
-        }
+        publish_shard(store, &key, staging, &summary, options).await?;
         total_fingerprint.merge(&summary.content_fingerprint);
         total_bytes = total_bytes
             .checked_add(summary.byte_size)
@@ -461,6 +457,16 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
             .into(),
             shuffle_seed: options.offline_shuffle.map(|shuffle| shuffle.seed),
             max_shard_bytes: options.max_shard_bytes,
+            container_format_version: Some(2),
+            directory_encoding: Some({
+                let encoding = options.directory_encoding;
+                match encoding {
+                    shardpack_format::DirectoryEncoding::Fixed => "fixed",
+                    shardpack_format::DirectoryEncoding::Compact => "compact",
+                    shardpack_format::DirectoryEncoding::Auto => "auto",
+                }
+                .to_owned()
+            }),
         }),
         portability: options.portability as i32,
         durability: options.durability as i32,
@@ -489,7 +495,7 @@ async fn materialize_layout_async_inner<S: AsyncSourceReader + Send>(
         .try_into()
         .expect("validated ID");
     let layout_object_key = manifest_object_key(&options.layout_prefix, &id);
-    let layout = publish_layout(store, &layout_object_key, layout).await?;
+    let layout = publish_materialized_layout(store, &layout_object_key, layout, options).await?;
     Ok(Materialization {
         layout,
         layout_object_key,

@@ -1,5 +1,6 @@
 from os import PathLike
 from types import TracebackType
+from typing import Self
 
 from ._native import EpochScheduler as EpochScheduler
 from ._native import Record as Record
@@ -37,6 +38,7 @@ class Dataset:
         cache_dir: str | PathLike[str] | None = None,
         cache_max_bytes: int = 274_877_906_944,
         cache_mode: str = "ciphertext",
+        stage_downloads: bool = False,
         network_concurrency: int = 2,
         network_prefetch_bytes: int = 67_108_864,
         shuffle_max_records: int = 0,
@@ -62,11 +64,13 @@ class DatasetWriter:
         config: Config | None = None,
         config_path: str | PathLike[str] | None = None,
         store: str | None = None,
-        target_shard_bytes: int = 1_073_741_824,
+        cloudflare_b2: bool = False,
+        target_shard_bytes: int | None = None,
         max_shard_bytes: int | None = None,
         target_block_bytes: int = 16_777_216,
         block_codec: str = "none",
         zstd_level: int = 1,
+        directory_encoding: str = "auto",
         object_prefix: str = "shards",
         layout_prefix: str = "layouts",
         queue_batches: int = 2,
@@ -85,7 +89,7 @@ class DatasetWriter:
     ) -> int: ...
     def finish(self) -> str: ...
     def abort(self) -> None: ...
-    def __enter__(self) -> DatasetWriter: ...
+    def __enter__(self) -> Self: ...
     def __exit__(
         self,
         exc_type: type[BaseException] | None,

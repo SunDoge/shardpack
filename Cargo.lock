@@ -2190,6 +2190,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "usage-rs",
+ "zeroize",
  "zrip",
 ]
 
@@ -2339,6 +2340,7 @@ dependencies = [
 name = "shardpack-storage"
 version = "0.1.2"
 dependencies = [
+ "async-stream",
  "bytes",
  "futures-util",
  "opendal",

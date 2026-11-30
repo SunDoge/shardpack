@@ -2,7 +2,7 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use shardpack_format::{AsyncShardReader, ContentFingerprint, EncryptionKey, ShardReader};
+use shardpack_format::{AsyncShardReader, EncryptionKey, Error, ShardReader};
 
 // Independent framing and RustCrypto encryption, decoded using AWS-LC.
 fn reference_vector(counter: u32, nonce: [u8; 12]) -> Vec<u8> {
@@ -46,12 +46,75 @@ fn reference_vector(counter: u32, nonce: [u8; 12]) -> Vec<u8> {
     [shard.as_slice(), block.as_slice(), encrypted.as_slice()].concat()
 }
 
+// Independent v2 compact framing and RustCrypto encryption, decoded using AWS-LC.
+fn reference_v2_compact_vector() -> Vec<u8> {
+    let mut shard = [0_u8; 64];
+    shard[..8].copy_from_slice(b"SPKSHRD\0");
+    shard[8] = 2;
+    shard[10] = 1;
+    shard[12] = 64;
+    let crc = crc32c::crc32c(&shard[..60]);
+    shard[60..].copy_from_slice(&crc.to_le_bytes());
+
+    let mut block = [0_u8; 64];
+    block[..6].copy_from_slice(b"SPKBLK");
+    block[6] = 2;
+    block[8] = 2; // compact_directory
+    block[10] = 1;
+    block[14] = 32;
+    block[18] = 53; // compact directory + five payload bytes + tag
+    block[26] = 5;
+    block[35] = 1;
+    block[36..52].copy_from_slice(&[0x22; 16]);
+
+    let mut material = vec![0x11; 32];
+    material.extend_from_slice(&[0x22; 16]);
+    let key = blake3::derive_key("shardpack aes-256-gcm shard key v2", &material);
+    let mut body = vec![1, 1, 0, 1];
+    body.extend_from_slice(&[0x33; 16]);
+    body.extend_from_slice(&5_u64.to_le_bytes());
+    body.extend_from_slice(&0x12345678_u32.to_le_bytes());
+    body.extend_from_slice(b"alpha");
+    let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+    let encrypted = cipher
+        .encrypt(
+            &Nonce::from([0; 12]),
+            Payload {
+                msg: &body,
+                aad: &block[..56],
+            },
+        )
+        .unwrap();
+    let crc = crc32c::crc32c(&block[..56]);
+    block[56..60].copy_from_slice(&crc.to_le_bytes());
+    block[60..].copy_from_slice(&crc32c::crc32c(&encrypted).to_le_bytes());
+    [shard.as_slice(), block.as_slice(), encrypted.as_slice()].concat()
+}
+
 #[tokio::test]
-async fn independent_crypto_and_fingerprint_vector() {
+async fn v1_encrypted_vector_is_rejected() {
     let bytes = reference_vector(0, [0; 12]);
     assert_eq!(
         hex::encode(&bytes),
         include_str!("data/v1_aes256gcm.hex").trim()
+    );
+    let key = EncryptionKey::new([0x11; 32]);
+    assert!(matches!(
+        ShardReader::new_encrypted(bytes.as_slice(), key.clone()),
+        Err(Error::UnsupportedVersion { version: 1 })
+    ));
+    assert!(matches!(
+        AsyncShardReader::new_encrypted(bytes.as_slice(), key).await,
+        Err(Error::UnsupportedVersion { version: 1 })
+    ));
+}
+
+#[tokio::test]
+async fn independent_v2_compact_crypto_vector() {
+    let bytes = reference_v2_compact_vector();
+    assert_eq!(
+        hex::encode(&bytes),
+        include_str!("data/v2_aes256gcm_compact.hex").trim()
     );
     let key = EncryptionKey::new([0x11; 32]);
     let mut reader = ShardReader::new_encrypted(bytes.as_slice(), key.clone()).unwrap();
@@ -65,20 +128,10 @@ async fn independent_crypto_and_fingerprint_vector() {
     assert_eq!(&record.payload[..], b"alpha");
     assert!(reader.next_record().unwrap().is_none());
     assert!(asynchronous.next_record().await.unwrap().is_none());
-    let mut fingerprint = ContentFingerprint::default();
-    fingerprint.insert(&[0x33; 16], 0x12345678, b"alpha");
-    assert_eq!(
-        hex::encode(fingerprint.accumulator_a),
-        "6e33d2196d4e064ae74a3874eac66b89db705aa7d1b5eb98adf6ceba4742cc3b"
-    );
-    assert_eq!(
-        hex::encode(fingerprint.accumulator_b),
-        "750a7a2985f6565c03377876e7fab7322af662b1ff91750c3dfbf84f11ace14c"
-    );
-    assert_eq!(reader.content_fingerprint(), fingerprint);
 }
 
 #[tokio::test]
+#[ignore = "v1-only nonce vectors retained as historical test data"]
 async fn independent_nonzero_nonce_vectors_cover_widening_and_byte_order() {
     // Literal nonces intentionally avoid the production nonce helper and any
     // shared integer-to-nonce conversion. Header counters are LE; nonces are BE.

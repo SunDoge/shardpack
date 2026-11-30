@@ -392,6 +392,108 @@ def test_buffer_writer_materializes_numpy_batches(tmp_path: Path) -> None:
     }
 
 
+def test_cloudflare_b2_writer_profile_accepts_encrypted_batches(tmp_path: Path) -> None:
+    config = {
+        "version": 1,
+        "default_store": "local",
+        "stores": {"local": {"type": "filesystem", "root": tmp_path / "objects"}},
+    }
+    writer = shardpack.DatasetWriter(
+        bytes([0x65]) * 32,
+        tmp_path / "staging",
+        config=config,
+        cloudflare_b2=True,
+        encryption_key_id="test-key",
+        encryption_key=bytes([0x66]) * 32,
+    )
+    assert (
+        writer.write_batch(
+            b"ciphertext source",
+            np.array([0, 17], dtype=np.uint64),
+            np.zeros((1, 16), dtype=np.uint8),
+        )
+        == 1
+    )
+    layout = writer.finish()
+    dataset = shardpack.Dataset(layout, config=config)
+    records = list(dataset.records(encryption_key_id="test-key", encryption_key=bytes([0x66]) * 32))
+    assert [bytes(record.payload) for record in records] == [b"ciphertext source"]
+    tuned_writer = shardpack.DatasetWriter(
+        bytes([0x65]) * 32,
+        tmp_path / "staging",
+        config=config,
+        cloudflare_b2=True,
+        target_shard_bytes=1024,
+        max_shard_bytes=2048,
+        encryption_key_id="test-key",
+        encryption_key=bytes([0x66]) * 32,
+    )
+    assert (
+        tuned_writer.write_batch(
+            b"tuned",
+            np.array([0, 5], dtype=np.uint64),
+            np.zeros((1, 16), dtype=np.uint8),
+        )
+        == 1
+    )
+    tuned = shardpack.Dataset(tuned_writer.finish(), config=config)
+    for cache_mode in ("ciphertext", "plaintext"):
+        assert [
+            bytes(record.payload)
+            for record in tuned.records(
+                cache_dir=tmp_path / "cache",
+                cache_mode=cache_mode,
+                stage_downloads=True,
+                encryption_key_id="test-key",
+                encryption_key=bytes([0x66]) * 32,
+            )
+        ] == [b"tuned"]
+    with pytest.raises(ValueError, match="stage_downloads requires cache_dir"):
+        tuned.records(stage_downloads=True)
+
+
+def test_buffer_writer_round_trips_v2_compact_shards(tmp_path: Path) -> None:
+    object_root = tmp_path / "objects"
+    config = {
+        "version": 1,
+        "default_store": "local",
+        "stores": {"local": {"type": "filesystem", "root": object_root}},
+    }
+    writer = shardpack.DatasetWriter(
+        bytes([0x62]) * 32,
+        tmp_path / "staging",
+        config=config,
+        directory_encoding="compact",
+    )
+    assert (
+        writer.write_batch(
+            b"alphabetagamma",
+            np.array([0, 5, 9, 14], dtype=np.uint64),
+            np.stack([np.arange(16, dtype=np.uint8) + value for value in range(3)]),
+        )
+        == 3
+    )
+    layout_key = writer.finish()
+
+    records = list(shardpack.Dataset(layout_key, config=config).records())
+    assert [bytes(record.payload) for record in records] == [b"alpha", b"beta", b"gamma"]
+
+
+def test_buffer_writer_rejects_unknown_directory_encoding(tmp_path: Path) -> None:
+    config = {
+        "version": 1,
+        "default_store": "local",
+        "stores": {"local": {"type": "filesystem", "root": tmp_path / "objects"}},
+    }
+    with pytest.raises(ValueError, match="directory_encoding"):
+        shardpack.DatasetWriter(
+            bytes([0x62]) * 32,
+            tmp_path / "staging",
+            config=config,
+            directory_encoding="compressed",
+        )
+
+
 def test_buffer_writer_aborts_exceptional_context_without_publishing(tmp_path: Path) -> None:
     object_root = tmp_path / "objects"
     config = {

@@ -3,9 +3,10 @@ use std::io::Write;
 use snafu::ResultExt;
 
 use crate::{
-    BlockCodec, BlockHeader, ContentFingerprint, EncryptionAlgorithm, FORMAT_VERSION,
-    RECORD_ENTRY_SIZE, RecordEntry, Result, ShardHeader,
+    BlockCodec, BlockHeader, ContentFingerprint, DirectoryEncoding, EncryptionAlgorithm,
+    FORMAT_VERSION, RECORD_ENTRY_SIZE, RecordEntry, Result, ShardHeader,
     checksum::{crc32c, crc32c_slices},
+    directory::encode_directory,
     encryption,
     error::IoSnafu,
 };
@@ -50,11 +51,19 @@ pub struct ShardWriter<W> {
     encryption_key: Option<crate::EncryptionKey>,
     encryption_salt: [u8; 16],
     compressor: Option<zrip::CompressContext>,
+    format_version: u16,
+    directory_encoding: DirectoryEncoding,
 }
 
 impl<W: Write> ShardWriter<W> {
     pub fn new(output: W, options: WriterOptions) -> Result<Self> {
-        Self::new_inner(output, options, None)
+        Self::new_inner(
+            output,
+            options,
+            None,
+            FORMAT_VERSION,
+            DirectoryEncoding::Auto,
+        )
     }
 
     pub fn new_encrypted(
@@ -62,20 +71,52 @@ impl<W: Write> ShardWriter<W> {
         options: WriterOptions,
         encryption_key: crate::EncryptionKey,
     ) -> Result<Self> {
-        Self::new_inner(output, options, Some(encryption_key))
+        Self::new_inner(
+            output,
+            options,
+            Some(encryption_key),
+            FORMAT_VERSION,
+            DirectoryEncoding::Auto,
+        )
+    }
+
+    pub fn new_with_directory(
+        output: W,
+        options: WriterOptions,
+        directory_encoding: DirectoryEncoding,
+    ) -> Result<Self> {
+        Self::new_inner(output, options, None, FORMAT_VERSION, directory_encoding)
+    }
+
+    pub fn new_encrypted_with_directory(
+        output: W,
+        options: WriterOptions,
+        directory_encoding: DirectoryEncoding,
+        encryption_key: crate::EncryptionKey,
+    ) -> Result<Self> {
+        Self::new_inner(
+            output,
+            options,
+            Some(encryption_key),
+            FORMAT_VERSION,
+            directory_encoding,
+        )
     }
 
     fn new_inner(
         output: W,
         options: WriterOptions,
         encryption_key: Option<crate::EncryptionKey>,
+        format_version: u16,
+        directory_encoding: DirectoryEncoding,
     ) -> Result<Self> {
         let mut encryption_salt = [0_u8; 16];
         if encryption_key.is_some() {
             getrandom::fill(&mut encryption_salt)
                 .map_err(|source| crate::Error::Random { source })?;
         }
-        let encryption_key = encryption_key.map(|key| key.derive_for_shard(&encryption_salt));
+        let encryption_key =
+            encryption_key.map(|key| key.derive_for_shard(&encryption_salt, format_version));
         let compressor = if options.codec == BlockCodec::Zstd {
             let mut compressor = zrip::CompressContext::new(options.zstd_level)
                 .map_err(|source| crate::Error::Compression { source })?;
@@ -100,11 +141,13 @@ impl<W: Write> ShardWriter<W> {
             encryption_key,
             encryption_salt,
             compressor,
+            format_version,
+            directory_encoding,
         };
         let encrypted = writer.encryption_key.is_some();
         writer.write_exact(
             &ShardHeader {
-                version: FORMAT_VERSION,
+                version: format_version,
                 flags: u16::from(encrypted),
             }
             .encode(),
@@ -161,23 +204,21 @@ impl<W: Write> ShardWriter<W> {
                 reason: "shard contains too many blocks",
             });
         }
-        self.directory.clear();
-        let directory_bytes = self.entries.len().checked_mul(RECORD_ENTRY_SIZE).ok_or(
+        let fixed_directory_bytes = self.entries.len().checked_mul(RECORD_ENTRY_SIZE).ok_or(
             crate::Error::InvalidDirectory {
                 reason: "directory size overflow",
             },
         )?;
-        u32::try_from(directory_bytes).map_err(|_| crate::Error::InvalidDirectory {
+        self.directory
+            .try_reserve(fixed_directory_bytes)
+            .map_err(|_| crate::Error::InvalidDirectory {
+                reason: "cannot allocate record directory",
+            })?;
+        let compact =
+            encode_directory(&self.entries, self.directory_encoding, &mut self.directory)?;
+        u32::try_from(self.directory.len()).map_err(|_| crate::Error::InvalidDirectory {
             reason: "directory exceeds u32 size",
         })?;
-        self.directory.try_reserve(directory_bytes).map_err(|_| {
-            crate::Error::InvalidDirectory {
-                reason: "cannot allocate record directory",
-            }
-        })?;
-        for entry in &self.entries {
-            self.directory.extend_from_slice(&entry.encode());
-        }
         let compressed = match self.options.codec {
             BlockCodec::None => None,
             BlockCodec::Zstd => Some(
@@ -210,7 +251,7 @@ impl<W: Write> ShardWriter<W> {
                 reason: "stored block body size overflow",
             })?;
         let mut header = BlockHeader {
-            version: FORMAT_VERSION,
+            version: self.format_version,
             flags: u16::from(
                 self.entries.len() == 1
                     && self
@@ -218,7 +259,7 @@ impl<W: Write> ShardWriter<W> {
                         .len()
                         .checked_add(self.payload.len())
                         .is_none_or(|bytes| bytes > self.options.target_block_bytes),
-            ),
+            ) | if compact { 2 } else { 0 },
             record_count: u32::try_from(self.entries.len()).map_err(|_| {
                 crate::Error::InvalidRecord {
                     reason: "too many records in block",

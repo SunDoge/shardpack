@@ -38,7 +38,7 @@ impl ShardHeader {
             });
         }
         let version = u16::from_le_bytes(bytes[8..10].try_into().expect("fixed slice"));
-        if version != FORMAT_VERSION {
+        if !crate::supported_format_version(version) {
             return Err(Error::UnsupportedVersion { version });
         }
         if u32::from_le_bytes(bytes[12..16].try_into().expect("fixed slice")) as usize
@@ -79,12 +79,12 @@ mod tests {
         }
 
         let unsupported = ShardHeader {
-            version: 2,
+            version: 3,
             ..Default::default()
         };
         assert!(matches!(
             ShardHeader::decode(&unsupported.encode()),
-            Err(Error::UnsupportedVersion { version: 2 })
+            Err(Error::UnsupportedVersion { version: 3 })
         ));
     }
 }

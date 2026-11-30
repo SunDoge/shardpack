@@ -64,6 +64,7 @@ pub struct LocalCache {
     metrics: CacheMetrics,
     mode: CacheMode,
     decryption_key: Option<shardpack_format::EncryptionKey>,
+    stage_downloads: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -114,6 +115,7 @@ impl LocalCache {
             metrics: CacheMetrics::default(),
             mode: CacheMode::Ciphertext,
             decryption_key: None,
+            stage_downloads: false,
         }
     }
 
@@ -133,6 +135,13 @@ impl LocalCache {
     pub fn with_plaintext(mut self, key: shardpack_format::EncryptionKey) -> Self {
         self.mode = CacheMode::Plaintext;
         self.decryption_key = Some(key);
+        self
+    }
+
+    /// Finish and verify a cold download before handing its file to the consumer.
+    #[must_use]
+    pub fn with_staged_downloads(mut self, enabled: bool) -> Self {
+        self.stage_downloads = enabled;
         self
     }
 
@@ -224,16 +233,18 @@ impl LocalCache {
             .open(&temporary)
             .await
             .map_err(|source| io_error("create temporary entry", &temporary, source))?;
+        let temporary_guard = TemporaryGuard(Some(temporary.clone()));
         let mut remote = store
-            .stream(object_key)
+            .stream_immutable(object_key, expected_bytes)
             .await
             .map_err(|source| Error::Storage { source })?;
         let cache_root = self.root.clone();
         let max_bytes = self.max_bytes;
         let metrics = self.metrics.clone();
+        let (staged_sender, staged_receiver) = staging_channel(self.stage_downloads);
         let stream = try_stream! {
             let _download_lock = download_lock;
-            let mut guard = TemporaryGuard(Some(temporary.clone()));
+            let mut guard = temporary_guard;
             let mut file = file;
             let mut hasher = blake3::Hasher::new();
             let mut byte_size = 0_u64;
@@ -242,7 +253,7 @@ impl LocalCache {
                 hasher.update(&chunk);
                 byte_size = byte_size.saturating_add(chunk.len() as u64);
                 metrics.0.downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                yield chunk;
+                if staged_sender.is_none() { yield chunk; }
             }
             file.sync_all().await.map_err(|source| io_error("sync temporary entry", &temporary, source))?;
             drop(file);
@@ -262,16 +273,16 @@ impl LocalCache {
             tokio::fs::remove_file(&temporary).await
                 .map_err(|source| io_error("remove temporary entry", &temporary, source))?;
             guard.0 = None;
+            if let Some(sender) = staged_sender {
+                let reader = open_file_if_expected_size(&final_path, expected_bytes).await?
+                    .ok_or(Error::IdentityMismatch { shard_id })?;
+                let _ = sender.send(reader);
+            }
             if let Some(limit) = max_bytes {
                 evict_to_limit(&cache_root, limit, &final_path, &metrics).await?;
             }
         };
-        Ok(CacheObject {
-            reader: Box::pin(StreamReader::new(
-                stream.map_err(|error: Error| std::io::Error::other(error)),
-            )),
-            plaintext: false,
-        })
+        finish_fill(stream, staged_receiver, shard_id, false).await
     }
 
     async fn open_plaintext(
@@ -327,17 +338,19 @@ impl LocalCache {
             .open(&temporary)
             .await
             .map_err(|source| io_error("create plaintext temporary entry", &temporary, source))?;
+        let temporary_guard = TemporaryGuard(Some(temporary.clone()));
         let mut remote = store
-            .open_reader(object_key)
+            .open_immutable_reader(object_key, expected_ciphertext_bytes)
             .await
             .map_err(|source| Error::Storage { source })?;
         let cache_root = self.root.clone();
         let max_bytes = self.max_bytes;
         let metrics = self.metrics.clone();
         let expected_remote_id = *shard_id.as_bytes();
+        let (staged_sender, staged_receiver) = staging_channel(self.stage_downloads);
         let stream = try_stream! {
             let _download_lock = download_lock;
-            let mut guard = TemporaryGuard(Some(temporary.clone()));
+            let mut guard = temporary_guard;
             let mut file = file;
             let mut remote_hasher = blake3::Hasher::new();
             let mut plaintext_hasher = blake3::Hasher::new();
@@ -353,7 +366,7 @@ impl LocalCache {
             let plain_header = shardpack_format::plaintext_shard_header(&shard_header)
                 .map_err(|source| Error::Format { source })?;
             write_plain_chunk(&mut file, &temporary, &mut plaintext_hasher, &mut plaintext_bytes, &plain_header).await?;
-            yield Bytes::copy_from_slice(&plain_header);
+            if staged_sender.is_none() { yield Bytes::copy_from_slice(&plain_header); }
 
             loop {
                 let mut raw_header = [0_u8; shardpack_format::BLOCK_HEADER_SIZE];
@@ -390,9 +403,9 @@ impl LocalCache {
                     shardpack_format::plaintext_block(&raw_header, body, &key)
                         .map_err(|source| Error::Format { source })?;
                 write_plain_chunk(&mut file, &temporary, &mut plaintext_hasher, &mut plaintext_bytes, &plain_block_header).await?;
-                yield Bytes::copy_from_slice(&plain_block_header);
+                if staged_sender.is_none() { yield Bytes::copy_from_slice(&plain_block_header); }
                 write_plain_chunk(&mut file, &temporary, &mut plaintext_hasher, &mut plaintext_bytes, &plain_body).await?;
-                yield Bytes::from(plain_body);
+                if staged_sender.is_none() { yield Bytes::from(plain_body); }
             }
 
             file.sync_all().await
@@ -414,6 +427,12 @@ impl LocalCache {
             publish_file(&temporary, &final_path, shard_id).await?;
             publish_plaintext_metadata(&meta_path, metadata).await?;
             guard.0 = None;
+            if let Some(sender) = staged_sender {
+                let reader = open_file_if_expected_size(&final_path, plaintext_bytes).await?
+                    .ok_or(Error::IdentityMismatch { shard_id })?;
+                let buffered = tokio::io::BufReader::with_capacity(1024 * 1024, reader);
+                let _ = sender.send(verify_plaintext_reader(Box::pin(buffered), metadata, shard_id));
+            }
             if let Some(limit) = max_bytes {
                 evict_to_limit(&cache_root, limit, &final_path, &metrics).await?;
             }
@@ -421,12 +440,7 @@ impl LocalCache {
         // The final plaintext identity is not known until this cold stream has
         // been completely consumed. Runtime validation uses block AEAD during
         // the first pass; subsequent hits use the published local identity.
-        Ok(CacheObject {
-            reader: Box::pin(StreamReader::new(
-                stream.map_err(|error: Error| std::io::Error::other(error)),
-            )),
-            plaintext: true,
-        })
+        finish_fill(stream, staged_receiver, shard_id, true).await
     }
 
     /// Removes a cache entry that failed validation in the consuming reader.
@@ -953,6 +967,39 @@ async fn open_file_if_expected_size(
         standard.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
     let file = tokio::fs::File::from_std(standard);
     Ok(Some(Box::pin(file)))
+}
+
+fn staging_channel(
+    enabled: bool,
+) -> (
+    Option<tokio::sync::oneshot::Sender<AsyncObjectReader>>,
+    Option<tokio::sync::oneshot::Receiver<AsyncObjectReader>>,
+) {
+    if enabled {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    }
+}
+
+async fn finish_fill(
+    stream: impl futures_util::Stream<Item = Result<Bytes>> + Send + 'static,
+    staged: Option<tokio::sync::oneshot::Receiver<AsyncObjectReader>>,
+    shard_id: ShardId,
+    plaintext: bool,
+) -> Result<CacheObject> {
+    let reader: AsyncObjectReader = if let Some(receiver) = staged {
+        // Drive the verified download to completion without emitting its bytes.
+        let mut stream = Box::pin(stream);
+        while stream.try_next().await?.is_some() {}
+        receiver
+            .await
+            .map_err(|_| Error::IdentityMismatch { shard_id })?
+    } else {
+        Box::pin(StreamReader::new(stream.map_err(std::io::Error::other)))
+    };
+    Ok(CacheObject { reader, plaintext })
 }
 
 fn io_error(operation: &'static str, path: &Path, source: std::io::Error) -> Error {

@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping
 from os import PathLike
 from types import TracebackType
-from typing import Any
+from typing import Any, Self
 
 from ._native import Dataset as _NativeDataset
 from ._native import DatasetWriter as _NativeDatasetWriter
@@ -138,7 +138,7 @@ class DatasetWriter:
         """Stop without publishing a layout; already-admitted shards may remain."""
         self._native.abort()
 
-    def __enter__(self) -> DatasetWriter:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(

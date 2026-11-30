@@ -4,7 +4,7 @@ ShardPack has two independently versioned surfaces.
 
 | Surface | Current | Reader guarantee | Writer behavior |
 |---|---:|---|---|
-| Binary shard container | 1 | Reads plaintext and AES-256-GCM blocks under one v1 framing; rejects unknown versions, algorithms and flags | Writes v1; encryption is selected by flags and the block algorithm field |
+| Binary shard container | 2 | Reads only v2 plaintext and AES-256-GCM blocks; rejects v1 and unknown versions | Writes v2 with auto compact-directory selection by default |
 | Protobuf manifest package | `shardpack.v1` | Reads old v1 messages with absent optional fields and safely ignores unknown fields | Writes v1 using only assigned field numbers |
 | Record codec/schema | Per snapshot | Determined by codec name, codec version, and schema ID | No implicit schema conversion |
 

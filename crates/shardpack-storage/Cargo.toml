@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 [dependencies]
+async-stream.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 opendal.workspace = true

@@ -350,25 +350,39 @@ impl DatasetReader {
         {
             return self.next_record_once().await;
         }
-        let mut retries = 0_u32;
+        let mut retries = 0;
         let mut backoff = self.retry_policy.initial_backoff;
         loop {
-            let retry_position = self.retry_position();
-            match self.next_record_once().await {
+            let position = self.retry_position();
+            let mut error = match self.next_record_once().await {
                 Ok(record) => return Ok(record),
-                Err(error)
-                    if is_retryable(&error, self.cache.is_some())
-                        && retries < self.retry_policy.max_retries =>
+                Err(error) => error,
+            };
+            if !is_retryable(&error, self.cache.is_some())
+                || retries >= self.retry_policy.max_retries
+            {
+                return Err(error);
+            }
+            let checkpoint = self.checkpoint_from_retry_position(position);
+            // Release active cache download locks before invalidating or reopening.
+            self.current = None;
+            let prefetch_options = self.prefetch.as_ref().map(PrefetchQueue::options);
+            self.prefetch = None;
+            loop {
+                if !is_retryable(&error, self.cache.is_some())
+                    || retries >= self.retry_policy.max_retries
                 {
-                    retries += 1;
-                    self.metrics.retry(is_checksum_failure(&error));
-                    self.invalidate_failed_cache_entry().await?;
-                    tokio::time::sleep(backoff).await;
-                    backoff = backoff.saturating_mul(2).min(self.retry_policy.max_backoff);
-                    let checkpoint = self.checkpoint_from_retry_position(retry_position);
-                    self.restore_checkpoint(&checkpoint).await?;
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
+                retries += 1;
+                self.metrics.retry(is_checksum_failure(&error));
+                self.invalidate_failed_cache_entry().await?;
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(self.retry_policy.max_backoff);
+                match self.restore_checkpoint(&checkpoint, prefetch_options).await {
+                    Ok(()) => break,
+                    Err(recovery_error) => error = recovery_error,
+                }
             }
         }
     }
@@ -454,12 +468,15 @@ impl DatasetReader {
         }
     }
 
-    async fn restore_checkpoint(&mut self, checkpoint: &LoaderCheckpoint) -> Result<()> {
+    async fn restore_checkpoint(
+        &mut self,
+        checkpoint: &LoaderCheckpoint,
+        prefetch_options: Option<NetworkPrefetch>,
+    ) -> Result<()> {
         let cache = self.cache.clone();
         let retry_policy = self.retry_policy;
         let metrics = self.metrics.clone();
         let decryption_key = self.decryption_key.clone();
-        let prefetch_options = self.prefetch.as_ref().map(PrefetchQueue::options);
         let policy = if proto::LayoutState::try_from(self.layout.state)
             == Ok(proto::LayoutState::Incomplete)
         {
@@ -878,7 +895,7 @@ async fn open_object(
         })
     } else {
         let reader = store
-            .open_reader(&location.object_key)
+            .open_immutable_reader(&location.object_key, meta.byte_size)
             .await
             .map_err(|source| Error::Storage { source })?;
         Ok(PrefetchedObject {
@@ -1003,6 +1020,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1107,6 +1126,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1173,6 +1194,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1301,6 +1324,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1413,6 +1438,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1557,6 +1584,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1762,6 +1791,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1842,6 +1873,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn staged_http_shard_resumes_two_truncated_bodies_without_replaying_bytes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::Duration;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = shardpack_cache::LocalCache::new(cache_dir.path()).with_staged_downloads(true);
+        let mut writer = ShardWriter::new(
+            Vec::new(),
+            WriterOptions {
+                target_block_bytes: 64,
+                ..WriterOptions::default()
+            },
+        )
+        .unwrap();
+        for value in 0..8_u8 {
+            writer.add_record([value; 16], 0, &[value; 96]).unwrap();
+        }
+        let (valid, summary) = writer.finish().unwrap();
+        let id = shardpack_manifest::ShardId::from_slice(&summary.shard_id).unwrap();
+        let bytes = Arc::new(valid);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_bytes = bytes.clone();
+        let server = std::thread::spawn(move || {
+            let total = server_bytes.len();
+            let cuts = [total / 3, 2 * total / 3, total];
+            let mut offsets = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while offsets.len() < cuts.len() && std::time::Instant::now() < deadline {
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut socket);
+                let mut first = String::new();
+                request.read_line(&mut first).unwrap();
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        range = Some(value.trim().to_owned());
+                    }
+                }
+                assert!(first.contains(" /shards/resume.spk "));
+                let end = cuts[offsets.len()];
+                if first.starts_with("HEAD ") {
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
+                let offset = match range {
+                    None => {
+                        assert!(
+                            offsets.is_empty(),
+                            "first read must remain a cache-filling GET"
+                        );
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n").unwrap();
+                        0
+                    }
+                    Some(range) => {
+                        let (start, end) = range.split_once('-').unwrap();
+                        let offset: usize = start.parse().unwrap();
+                        assert_eq!(end, (total - 1).to_string());
+                        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {offset}-{}/{total}\r\nConnection: close\r\n\r\n", total-offset, total-1).unwrap();
+                        offset
+                    }
+                };
+                socket.write_all(&server_bytes[offset..end]).unwrap();
+                offsets.push(offset);
+            }
+            offsets
+        });
+
+        let store = shardpack_storage::Store::http(&format!("http://{address}")).unwrap();
+        let mut layout = proto::LayoutManifest {
+            snapshot_id: vec![9; 32],
+            builder_version: "truncated-http-test".into(),
+            recipe: Some(proto::LayoutRecipe {
+                target_shard_bytes: 4096,
+                target_block_bytes: 64,
+                block_codec: "none".into(),
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
+                ..Default::default()
+            }),
+            portability: proto::Portability::SelfContained as i32,
+            durability: proto::Durability::Durable as i32,
+            total_records: 8,
+            total_bytes: summary.byte_size,
+            content_fingerprint: Some(proto_fingerprint(summary.content_fingerprint)),
+            shards: vec![proto::ShardMeta {
+                shard_id: summary.shard_id.to_vec(),
+                location: Some(proto::ObjectLocation {
+                    store_id: "default".into(),
+                    object_key: "shards/resume.spk".into(),
+                }),
+                byte_size: summary.byte_size,
+                record_count: summary.record_count,
+                block_count: summary.block_count,
+                content_fingerprint: Some(proto_fingerprint(summary.content_fingerprint)),
+            }],
+            state: proto::LayoutState::Complete as i32,
+            ..Default::default()
+        };
+        layout.layout_id = layout_id(&layout).0.to_vec();
+        let mut reader = DatasetReader::new(store, layout)
+            .unwrap()
+            .with_cache(cache.clone())
+            .with_network_prefetch(NetworkPrefetch {
+                concurrency: 2,
+                max_bytes: 64,
+            })
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), reader.next_record())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.sample_id, [0; 16]);
+        assert_eq!(tokio::fs::read(cache.path_for(id)).await.unwrap(), *bytes);
+        for value in 1..8_u8 {
+            let item = reader.next_record().await.unwrap().unwrap();
+            assert_eq!(item.sample_id, [value; 16]);
+            assert_eq!(item.payload.as_ref(), &[value; 96]);
+        }
+        assert!(reader.next_record().await.unwrap().is_none());
+        assert_eq!(
+            server.join().unwrap(),
+            [0, bytes.len() / 3, 2 * bytes.len() / 3]
+        );
+        assert_eq!(
+            cache.metrics().snapshot().downloaded_bytes,
+            summary.byte_size
+        );
+    }
+
+    #[tokio::test]
     async fn retries_corrupt_transport_from_a_block_boundary() {
         let root = tempfile::tempdir().unwrap();
         let store = shardpack_storage::Store::filesystem(root.path()).unwrap();
@@ -1867,6 +2049,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
@@ -1954,6 +2138,8 @@ mod tests {
                 block_codec: "none".into(),
                 shuffle_seed: None,
                 max_shard_bytes: None,
+                container_format_version: Some(2),
+                directory_encoding: Some("auto".into()),
             }),
             portability: proto::Portability::SelfContained as i32,
             durability: proto::Durability::Durable as i32,
